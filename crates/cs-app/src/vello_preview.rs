@@ -1,0 +1,1271 @@
+//! Paints the circuit view with Vello on every platform.
+//! macOS renders straight into an IOSurface that Qt samples.
+//! Windows renders into a shared Direct3D12 texture that Qt samples.
+//! Linux renders into a Vulkan image that Qt samples through OpenGL or Vulkan.
+//! If that share cannot be opened, the finished image is copied back instead.
+//! A small change is drawn into a patch and copied onto the frame already on screen.
+
+use cs_engine::canvas::{Canvas, Palette, Rect};
+
+pub enum RegionPresent {
+    Painted,
+    Busy,
+    Fallback,
+    Skipped,
+}
+
+/// Queue a full frame. `false` means the presenter was busy or the GPU is
+/// unavailable; the caller keeps its dirty set and tries again later.
+pub fn present(canvas: &Canvas, palette: &Palette, width: u32, height: u32, dpr: f64) -> bool {
+    gpu::present(canvas, palette, width, height, dpr)
+}
+
+pub fn present_regions(
+    canvas: &Canvas,
+    palette: &Palette,
+    width: u32,
+    height: u32,
+    dpr: f64,
+    scene_rects: &[Rect],
+) -> RegionPresent {
+    gpu::present_regions(canvas, palette, width, height, dpr, scene_rects)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_vello_preview_release() {
+    gpu::release();
+}
+
+mod gpu {
+    use super::{Rect, RegionPresent};
+    use cs_engine::canvas::vello_draw::{self, color_of};
+    use cs_engine::canvas::{Canvas, Palette, VelloGpu};
+    #[cfg(target_os = "macos")]
+    use metal::foreign_types::ForeignType;
+    #[cfg(target_os = "macos")]
+    use std::ffi::c_void;
+    #[cfg(not(target_os = "macos"))]
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+    use vello::wgpu;
+    #[cfg(target_os = "macos")]
+    use vello::wgpu::hal::api::Metal;
+    use vello::{AaConfig, RenderParams, Scene};
+
+    #[cfg(any(windows, target_os = "linux"))]
+    use crate::vello_share::{self, ShareHandles};
+
+    unsafe extern "C" {
+        fn cs_image_frame_request_update(slot: i32);
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn cs_vello_shared_reset_needed(mtl_device: *mut c_void, width: i32, height: i32) -> i32;
+        fn cs_vello_shared_begin(
+            mtl_device: *mut c_void,
+            width: i32,
+            height: i32,
+            out_slot: *mut i32,
+            out_epoch: *mut i32,
+        ) -> *mut c_void;
+        fn cs_vello_shared_commit(slot: i32);
+        fn cs_vello_shared_has_base(width: i32, height: i32) -> i32;
+        fn cs_vello_shared_patch(patch_tex: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ImportedSurface {
+        epoch: i32,
+        ptr: usize,
+        /// Owns wgpu's retain of the IOSurface texture for as long as we sample it.
+        _texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    }
+
+    struct Scratch {
+        width: u32,
+        height: u32,
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    }
+
+    /// Private canvas frame used when the shared texture cannot be opened.
+    /// The readback buffer stays with the texture and is reused at this size.
+    #[cfg(not(target_os = "macos"))]
+    struct FrameTarget {
+        width: u32,
+        height: u32,
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        readback: wgpu::Buffer,
+    }
+
+    /// A frame Vello shares with Qt. Dropping it releases wgpu's reference.
+    /// The native image stays alive until `vello_share::release`.
+    #[cfg(any(windows, target_os = "linux"))]
+    struct SharedSurface {
+        epoch: i32,
+        width: u32,
+        height: u32,
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    }
+
+    struct Gpu {
+        vello: &'static VelloGpu,
+        #[cfg(target_os = "macos")]
+        surfaces: [Option<ImportedSurface>; 2],
+        /// Private frame used when the shared texture cannot be opened.
+        #[cfg(not(target_os = "macos"))]
+        frame: Option<FrameTarget>,
+        #[cfg(any(windows, target_os = "linux"))]
+        surfaces: [Option<SharedSurface>; 2],
+        #[cfg(any(windows, target_os = "linux"))]
+        shared: bool,
+        scratch: Option<Scratch>,
+    }
+
+    /// A frame the UI thread has recorded. The present thread submits it and
+    /// waits for the GPU, so `tick` does not sleep in wgpu's Metal poll.
+    struct Pending {
+        width: u32,
+        height: u32,
+        started: Instant,
+        clear: cs_engine::canvas::Color,
+        slot: i32,
+        /// Top-left of a partial patch. Absent for a full frame.
+        patch_origin: Option<(u32, u32)>,
+    }
+
+    enum Phase {
+        Idle,
+        /// Scene is recorded. The present thread still has to submit it.
+        Recorded(Pending),
+        /// Commands are on the GPU. The present thread is polling completion.
+        Waiting(Pending, Arc<AtomicBool>),
+    }
+
+    struct Slot {
+        gpu: Option<Gpu>,
+        scene: Option<Scene>,
+        failed: bool,
+        phase: Phase,
+        stop: bool,
+    }
+
+    static GPU: Mutex<Slot> = Mutex::new(Slot {
+        gpu: None,
+        scene: None,
+        failed: false,
+        phase: Phase::Idle,
+        stop: false,
+    });
+    static WAKE: Condvar = Condvar::new();
+    static PRESENTER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    #[cfg(not(target_os = "macos"))]
+    static FRAME_W: AtomicU32 = AtomicU32::new(0);
+    #[cfg(not(target_os = "macos"))]
+    static FRAME_H: AtomicU32 = AtomicU32::new(0);
+    /// Once the share fails, later frames copy pixels instead of trying again.
+    #[cfg(any(windows, target_os = "linux"))]
+    static SHARE_OFF: AtomicBool = AtomicBool::new(false);
+    #[cfg(any(windows, target_os = "linux"))]
+    static SHARE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    fn is_stopped() -> bool {
+        STOP.load(Ordering::Acquire)
+    }
+
+    fn lock_gpu() -> MutexGuard<'static, Slot> {
+        GPU.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn release() {
+        STOP.store(true, Ordering::Release);
+        {
+            let mut slot = lock_gpu();
+            slot.stop = true;
+        }
+        WAKE.notify_one();
+        if let Some(thread) = PRESENTER
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            let _ = thread.join();
+        }
+        // Drop imported textures before the native images, and destroy those
+        // images while the wgpu device is still alive.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut slot = lock_gpu();
+            if let Some(gpu) = slot.gpu.as_mut() {
+                gpu.frame = None;
+                gpu.scratch = None;
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    gpu.surfaces = [None, None];
+                    gpu.shared = false;
+                }
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        vello_share::release();
+        let mut slot = lock_gpu();
+        slot.gpu = None;
+        slot.scene = None;
+        slot.phase = Phase::Idle;
+    }
+
+    fn ensure_presenter() {
+        let mut presenter = PRESENTER.lock().unwrap_or_else(|err| err.into_inner());
+        if presenter.is_some() {
+            return;
+        }
+        *presenter = std::thread::Builder::new()
+            .name("vello-present".into())
+            .spawn(presenter_loop)
+            .ok();
+    }
+
+    pub fn present(canvas: &Canvas, palette: &Palette, width: u32, height: u32, dpr: f64) -> bool {
+        ensure_presenter();
+        let dpr = if dpr.is_finite() { dpr.max(1.0) } else { 1.0 };
+        let width = ((width as f64) * dpr).round() as u32;
+        let height = ((height as f64) * dpr).round() as u32;
+        let width = width.clamp(1, 8192);
+        let height = height.clamp(1, 8192);
+
+        // try_lock: the present thread may still be finishing the previous frame.
+        // The UI thread must not wait. A false return leaves the dirty set for
+        // the next tick, same as present_regions' Busy.
+        let mut slot = match GPU.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        if slot.failed || slot.stop || matches!(slot.phase, Phase::Waiting(..)) {
+            return false;
+        }
+        let scene = slot.scene.get_or_insert_with(Scene::new);
+        vello_draw::record(scene, canvas, palette, width, height, dpr);
+        slot.phase = Phase::Recorded(Pending {
+            width,
+            height,
+            started: Instant::now(),
+            clear: palette.canvas,
+            slot: 0,
+            patch_origin: None,
+        });
+        drop(slot);
+        WAKE.notify_one();
+        true
+    }
+
+    pub fn present_regions(
+        canvas: &Canvas,
+        palette: &Palette,
+        width: u32,
+        height: u32,
+        dpr: f64,
+        scene_rects: &[Rect],
+    ) -> RegionPresent {
+        if scene_rects.is_empty() {
+            return RegionPresent::Skipped;
+        }
+        let dpr = if dpr.is_finite() { dpr.max(1.0) } else { 1.0 };
+        let full_w = (((width as f64) * dpr).round() as u32).clamp(1, 8192);
+        let full_h = (((height as f64) * dpr).round() as u32).clamp(1, 8192);
+        if !has_base(full_w, full_h) {
+            return RegionPresent::Fallback;
+        }
+        let Some((x, y, patch_w, patch_h)) = patch_bounds(canvas, scene_rects, full_w, full_h, dpr)
+        else {
+            return RegionPresent::Skipped;
+        };
+        let area = (patch_w as f64) * (patch_h as f64);
+        let frame = (full_w as f64) * (full_h as f64);
+        if area > frame * 0.5 {
+            return RegionPresent::Fallback;
+        }
+        ensure_presenter();
+        let mut slot = match GPU.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::WouldBlock) => return RegionPresent::Busy,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        if slot.failed || slot.stop || !matches!(slot.phase, Phase::Idle) {
+            return RegionPresent::Busy;
+        }
+        if slot.gpu.is_none() {
+            return RegionPresent::Fallback;
+        }
+        let scene = slot.scene.get_or_insert_with(Scene::new);
+        vello_draw::record_at(
+            scene, canvas, palette, full_w, full_h, x, y, patch_w, patch_h, dpr,
+        );
+        slot.phase = Phase::Recorded(Pending {
+            width: patch_w,
+            height: patch_h,
+            started: Instant::now(),
+            clear: palette.canvas,
+            slot: 0,
+            patch_origin: Some((x, y)),
+        });
+        drop(slot);
+        WAKE.notify_one();
+        RegionPresent::Painted
+    }
+
+    fn presenter_loop() {
+        loop {
+            let mut slot = lock_gpu();
+            if slot.stop {
+                return;
+            }
+            if !matches!(slot.phase, Phase::Recorded(_)) {
+                slot = WAKE.wait(slot).unwrap_or_else(|err| err.into_inner());
+                if slot.stop {
+                    return;
+                }
+            }
+            let init_dims = match &slot.phase {
+                Phase::Recorded(pending) if slot.gpu.is_none() => {
+                    Some((pending.width, pending.height))
+                }
+                Phase::Recorded(_) => None,
+                _ => continue,
+            };
+            if let Some((w, h)) = init_dims {
+                drop(slot);
+                let res = init_gpu(w, h);
+                slot = lock_gpu();
+                if slot.stop {
+                    return;
+                }
+                match res {
+                    Ok(gpu) => {
+                        slot.gpu = Some(gpu);
+                    }
+                    Err(err) => {
+                        slot.failed = true;
+                        slot.phase = Phase::Idle;
+                        log_once(&err);
+                        continue;
+                    }
+                }
+                match &mut slot.phase {
+                    Phase::Recorded(pending) => pending.started = Instant::now(),
+                    _ => continue,
+                }
+            }
+            if let Err(err) = submit_recorded(&mut slot) {
+                #[cfg(any(windows, target_os = "linux"))]
+                if slot.gpu.as_ref().is_some_and(|gpu| gpu.shared) {
+                    forget_share(&mut slot);
+                    log_share_fallback(&err);
+                    continue;
+                }
+                slot.phase = Phase::Idle;
+                log_once(&err);
+                continue;
+            }
+            let (pending, done) = match &slot.phase {
+                Phase::Waiting(pending, done) => (
+                    Pending {
+                        width: pending.width,
+                        height: pending.height,
+                        started: pending.started,
+                        clear: pending.clear,
+                        slot: pending.slot,
+                        patch_origin: pending.patch_origin,
+                    },
+                    Arc::clone(done),
+                ),
+                _ => continue,
+            };
+            // Poll without wgpu's 1 ms sleep. The lock is released between
+            // checks; phase stays Waiting so tick() returns instead of waiting.
+            let (mut slot, ready) = wait_until_gpu_idle(slot, pending.started, &done);
+            if slot.stop {
+                return;
+            }
+            if !ready {
+                slot.phase = Phase::Idle;
+                log_once("GPU frame was not finished after 500 ms");
+                continue;
+            }
+            slot = if pending.patch_origin.is_some() {
+                publish_patch(slot, &pending)
+            } else {
+                publish_target(slot, &pending)
+            };
+            if slot.stop {
+                return;
+            }
+            slot.phase = Phase::Idle;
+            drop(slot);
+            unsafe { cs_image_frame_request_update(crate::image_frame::Slot::Canvas as i32) };
+        }
+    }
+
+    fn submit_recorded(slot: &mut Slot) -> Result<(), String> {
+        let Slot {
+            gpu, scene, phase, ..
+        } = slot;
+        let Phase::Recorded(pending) = phase else {
+            return Ok(());
+        };
+        let width = pending.width;
+        let height = pending.height;
+        let started = pending.started;
+        let clear = pending.clear;
+        let gpu = gpu
+            .as_mut()
+            .ok_or_else(|| "GPU released before submit".to_string())?;
+        let scene = scene
+            .as_ref()
+            .ok_or_else(|| "scene missing before submit".to_string())?;
+        let patch = pending.patch_origin;
+        let surface_slot = if patch.is_none() {
+            bind_surface(gpu, width, height)?
+        } else {
+            0
+        };
+        let view = if patch.is_some() {
+            ensure_scratch(gpu, width, height);
+            gpu.scratch
+                .as_ref()
+                .ok_or_else(|| "patch target missing".to_string())?
+                .view
+                .clone()
+        } else {
+            full_frame_view(gpu, surface_slot)?
+        };
+        let params = RenderParams {
+            base_color: color_of(clear),
+            width,
+            height,
+            antialiasing_method: AaConfig::Area,
+        };
+        let done = gpu.vello.render_to_texture(scene, &view, &params)?;
+        *phase = Phase::Waiting(
+            Pending {
+                width,
+                height,
+                started,
+                clear,
+                slot: surface_slot,
+                patch_origin: patch,
+            },
+            done,
+        );
+        Ok(())
+    }
+
+    fn wait_until_gpu_idle(
+        slot: MutexGuard<'static, Slot>,
+        started: Instant,
+        done: &AtomicBool,
+    ) -> (MutexGuard<'static, Slot>, bool) {
+        if slot.stop || is_stopped() {
+            return (slot, false);
+        }
+        let Some(vello) = slot.gpu.as_ref().map(|gpu| gpu.vello) else {
+            return (slot, false);
+        };
+        drop(slot);
+        let remaining = Duration::from_millis(500).saturating_sub(started.elapsed());
+        let ready = vello.wait_for_flag(done, remaining, is_stopped);
+        (lock_gpu(), ready)
+    }
+
+    fn publish_target(
+        slot: MutexGuard<'static, Slot>,
+        pending: &Pending,
+    ) -> MutexGuard<'static, Slot> {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { cs_vello_shared_commit(pending.slot) };
+            slot
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(any(windows, target_os = "linux"))]
+            if slot.gpu.as_ref().is_some_and(|gpu| gpu.shared) {
+                vello_share::commit(pending.slot as usize);
+                return slot;
+            }
+            let _ = pending.slot;
+            let copied = {
+                let Some(gpu) = slot.gpu.as_ref() else {
+                    return slot;
+                };
+                let Some(frame) = gpu.frame.as_ref() else {
+                    log_once("frame target missing");
+                    return slot;
+                };
+                (
+                    gpu.vello,
+                    frame.texture.clone(),
+                    frame.readback.clone(),
+                    frame.width,
+                    frame.height,
+                )
+            };
+            drop(slot);
+            let (vello, texture, readback_buf, width, height) = copied;
+            readback(vello, &texture, &readback_buf, width, height);
+            lock_gpu()
+        }
+    }
+
+    fn publish_patch(
+        slot: MutexGuard<'static, Slot>,
+        pending: &Pending,
+    ) -> MutexGuard<'static, Slot> {
+        let Some((x, y)) = pending.patch_origin else {
+            return slot;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let Some(gpu) = slot.gpu.as_ref() else {
+                log_once("GPU released before patch");
+                return slot;
+            };
+            let Some(scratch) = gpu.scratch.as_ref() else {
+                log_once("patch target missing");
+                return slot;
+            };
+            let tex = match metal_texture(&scratch.texture) {
+                Ok(tex) => tex,
+                Err(err) => {
+                    log_once(&err);
+                    return slot;
+                }
+            };
+            let ok = unsafe {
+                cs_vello_shared_patch(
+                    tex,
+                    x as i32,
+                    y as i32,
+                    pending.width as i32,
+                    pending.height as i32,
+                )
+            };
+            if ok == 0 {
+                log_once("IOSurface patch failed");
+            }
+            slot
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(any(windows, target_os = "linux"))]
+            if slot.gpu.as_ref().is_some_and(|gpu| gpu.shared) {
+                let (mut slot, ok) = composite_shared(slot, x, y, pending.width, pending.height);
+                if !ok && !slot.stop {
+                    log_share_fallback("shared patch failed");
+                    forget_share(&mut slot);
+                }
+                return slot;
+            }
+            let (slot, ok) = composite_patch(slot, x, y, pending.width, pending.height);
+            if !ok && !slot.stop {
+                log_once("frame patch failed");
+            }
+            slot
+        }
+    }
+
+    fn init_gpu(width: u32, height: u32) -> Result<Gpu, String> {
+        let vello = VelloGpu::get().map_err(str::to_string)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = (width, height);
+        #[cfg(target_os = "macos")]
+        log_ready(width, height, "direct", &vello.adapter_info().name);
+        Ok(Gpu {
+            vello,
+            #[cfg(target_os = "macos")]
+            surfaces: [None, None],
+            #[cfg(not(target_os = "macos"))]
+            frame: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            surfaces: [None, None],
+            #[cfg(any(windows, target_os = "linux"))]
+            shared: false,
+            scratch: None,
+        })
+    }
+
+    fn ensure_scratch(gpu: &mut Gpu, width: u32, height: u32) {
+        if gpu
+            .scratch
+            .as_ref()
+            .is_some_and(|scratch| scratch.width == width && scratch.height == height)
+        {
+            return;
+        }
+        let device = gpu.vello.device();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vello-patch"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        gpu.scratch = Some(Scratch {
+            width,
+            height,
+            texture,
+            view,
+        });
+    }
+
+    fn patch_bounds(
+        canvas: &Canvas,
+        scene_rects: &[Rect],
+        full_w: u32,
+        full_h: u32,
+        dpr: f64,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let vp = canvas.viewport();
+        let center = vp.center();
+        let s = (vp.zoom() * dpr).max(1e-6);
+        let tx = full_w as f64 * 0.5 - center.x * s;
+        let ty = full_h as f64 * 0.5 - center.y * s;
+        let mut x0 = f64::MAX;
+        let mut y0 = f64::MAX;
+        let mut x1 = f64::MIN;
+        let mut y1 = f64::MIN;
+        for rect in scene_rects {
+            x0 = x0.min(rect.left() * s + tx);
+            y0 = y0.min(rect.top() * s + ty);
+            x1 = x1.max(rect.right() * s + tx);
+            y1 = y1.max(rect.bottom() * s + ty);
+        }
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        x0 = (x0 - 2.0).floor().max(0.0);
+        y0 = (y0 - 2.0).floor().max(0.0);
+        x1 = (x1 + 2.0).ceil().min(full_w as f64);
+        y1 = (y1 + 2.0).ceil().min(full_h as f64);
+        let x = x0.round() as u32;
+        let y = y0.round() as u32;
+        if x >= full_w || y >= full_h {
+            return None;
+        }
+        let w = ((x1 - x0).round() as u32).min(full_w - x);
+        let h = ((y1 - y0).round() as u32).min(full_h - y);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some((x, y, w, h))
+    }
+
+    fn has_base(width: u32, height: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { cs_vello_shared_has_base(width as i32, height as i32) != 0 }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(any(windows, target_os = "linux"))]
+            if !SHARE_OFF.load(Ordering::Acquire) && vello_share::has_base(width, height) {
+                return true;
+            }
+            FRAME_W.load(Ordering::Acquire) == width && FRAME_H.load(Ordering::Acquire) == height
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn full_frame_view(gpu: &Gpu, surface_slot: i32) -> Result<wgpu::TextureView, String> {
+        gpu.surfaces
+            .get(surface_slot as usize)
+            .and_then(|surface| surface.as_ref())
+            .map(|surface| surface.view.clone())
+            .ok_or_else(|| "IOSurface target missing".to_string())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn full_frame_view(gpu: &Gpu, surface_slot: i32) -> Result<wgpu::TextureView, String> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if gpu.shared {
+            return gpu
+                .surfaces
+                .get(surface_slot as usize)
+                .and_then(|surface| surface.as_ref())
+                .map(|surface| surface.view.clone())
+                .ok_or_else(|| "shared target missing".to_string());
+        }
+        let _ = surface_slot;
+        gpu.frame
+            .as_ref()
+            .map(|frame| frame.view.clone())
+            .ok_or_else(|| "frame target missing".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_surface(gpu: &mut Gpu, width: u32, height: u32) -> Result<i32, String> {
+        let dev_ptr = metal_device(gpu.vello.device())?;
+        if unsafe { cs_vello_shared_reset_needed(dev_ptr, width as i32, height as i32) } != 0 {
+            gpu.surfaces = [None, None];
+        }
+        let mut surface_slot = 0i32;
+        let mut epoch = 0i32;
+        let ptr = unsafe {
+            cs_vello_shared_begin(
+                dev_ptr,
+                width as i32,
+                height as i32,
+                &mut surface_slot,
+                &mut epoch,
+            )
+        };
+        if ptr.is_null() || !(0..=1).contains(&surface_slot) {
+            return Err("IOSurface target failed".to_string());
+        }
+        let idx = surface_slot as usize;
+        let ptr_bits = ptr as usize;
+        let reuse = gpu.surfaces[idx]
+            .as_ref()
+            .is_some_and(|surface| surface.epoch == epoch && surface.ptr == ptr_bits);
+        if !reuse {
+            let (texture, view) = import_surface(gpu.vello.device(), ptr, width, height);
+            gpu.surfaces[idx] = Some(ImportedSurface {
+                epoch,
+                ptr: ptr_bits,
+                _texture: texture,
+                view,
+            });
+        }
+        Ok(surface_slot)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn bind_surface(gpu: &mut Gpu, width: u32, height: u32) -> Result<i32, String> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if !SHARE_OFF.load(Ordering::Acquire) {
+            match bind_shared(gpu, width, height) {
+                Ok(slot) => {
+                    gpu.shared = true;
+                    log_ready(width, height, "shared", &gpu.vello.adapter_info().name);
+                    return Ok(slot);
+                }
+                Err(err) => {
+                    gpu.shared = false;
+                    gpu.surfaces = [None, None];
+                    SHARE_OFF.store(true, Ordering::Release);
+                    vello_share::release();
+                    log_share_fallback(&err);
+                }
+            }
+        }
+        ensure_frame(gpu, width, height);
+        if gpu.frame.is_none() {
+            return Err("frame target missing".to_string());
+        }
+        FRAME_W.store(width, Ordering::Release);
+        FRAME_H.store(height, Ordering::Release);
+        log_ready(width, height, "readback", &gpu.vello.adapter_info().name);
+        Ok(0)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn bind_shared(gpu: &mut Gpu, width: u32, height: u32) -> Result<i32, String> {
+        if vello_share::is_blocked() {
+            return Err("shared texture is unavailable".to_string());
+        }
+        let handles = share_handles(gpu)?;
+        if vello_share::reset_needed(handles.device_bits, width, height) {
+            // Drop wgpu's references before begin() destroys the native images.
+            gpu.surfaces = [None, None];
+        }
+        let Some((surface_slot, epoch)) = vello_share::begin(&handles, width, height) else {
+            return Err("shared texture failed".to_string());
+        };
+        let ready = gpu.surfaces.iter().all(|surface| {
+            surface.as_ref().is_some_and(|surface| {
+                surface.epoch == epoch && surface.width == width && surface.height == height
+            })
+        });
+        if ready {
+            return Ok(surface_slot as i32);
+        }
+        let device = gpu.vello.device();
+        for index in 0..2 {
+            let reuse = gpu.surfaces[index].as_ref().is_some_and(|surface| {
+                surface.epoch == epoch && surface.width == width && surface.height == height
+            });
+            if reuse {
+                continue;
+            }
+            gpu.surfaces[index] = None;
+            let (texture, view) = import_shared(device, index, width, height)?;
+            gpu.surfaces[index] = Some(SharedSurface {
+                epoch,
+                width,
+                height,
+                texture,
+                view,
+            });
+        }
+        Ok(surface_slot as i32)
+    }
+
+    #[cfg(windows)]
+    fn share_handles(gpu: &Gpu) -> Result<ShareHandles, String> {
+        let device = gpu.vello.device();
+        unsafe {
+            device.as_hal::<wgpu::hal::api::Dx12, _, _>(|dev| {
+                let dev = dev.ok_or_else(|| "not a Direct3D12 device".to_string())?;
+                use windows::core::Interface;
+                Ok(ShareHandles {
+                    device_bits: dev.raw_device().as_raw() as usize as u64,
+                    device: dev.raw_device().clone(),
+                    queue: dev.raw_queue().clone(),
+                })
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn share_handles(gpu: &Gpu) -> Result<ShareHandles, String> {
+        use ash::vk::Handle;
+        let device = gpu.vello.device();
+        unsafe {
+            device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|dev| {
+                let dev = dev.ok_or_else(|| "not a Vulkan device".to_string())?;
+                Ok(ShareHandles {
+                    device_bits: dev.raw_device().handle().as_raw(),
+                    instance: dev.shared_instance().raw_instance().clone(),
+                    device: dev.raw_device().clone(),
+                    physical: dev.raw_physical_device(),
+                    queue: dev.raw_queue(),
+                })
+            })
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn share_texture_desc(width: u32, height: u32) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("vello-share"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }
+    }
+
+    #[cfg(windows)]
+    fn import_shared(
+        device: &wgpu::Device,
+        slot: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
+        let resource = vello_share::d3d12_resource(slot)
+            .ok_or_else(|| "shared texture handle failed".to_string())?;
+        let hal_tex = unsafe {
+            wgpu::hal::dx12::Device::texture_from_raw(
+                resource,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureDimension::D2,
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                1,
+                1,
+            )
+        };
+        let desc = share_texture_desc(width, height);
+        let texture =
+            unsafe { device.create_texture_from_hal::<wgpu::hal::api::Dx12>(hal_tex, &desc) };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok((texture, view))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_shared(
+        device: &wgpu::Device,
+        slot: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
+        let image = vello_share::vk_image(slot)
+            .ok_or_else(|| "shared texture handle failed".to_string())?;
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::hal::TextureUses::COPY_SRC
+                | wgpu::hal::TextureUses::COPY_DST
+                | wgpu::hal::TextureUses::RESOURCE
+                | wgpu::hal::TextureUses::STORAGE_READ_WRITE,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        // The empty callback leaves destruction to vello_share::release.
+        let hal_tex = unsafe {
+            wgpu::hal::vulkan::Device::texture_from_raw(image, &hal_desc, Some(Box::new(|| {})))
+        };
+        let desc = share_texture_desc(width, height);
+        let texture =
+            unsafe { device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &desc) };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok((texture, view))
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[allow(deprecated)]
+    fn composite_shared(
+        slot: MutexGuard<'static, Slot>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> (MutexGuard<'static, Slot>, bool) {
+        let Some((dst, src, copy_full)) = vello_share::patch_dest() else {
+            return (slot, false);
+        };
+        let (vello, dst_tex, src_tex, scratch_tex, frame_w, frame_h) = {
+            let Some(gpu) = slot.gpu.as_ref() else {
+                return (slot, false);
+            };
+            let Some(dst_surf) = gpu.surfaces[dst].as_ref() else {
+                return (slot, false);
+            };
+            let Some(src_surf) = gpu.surfaces[src].as_ref() else {
+                return (slot, false);
+            };
+            let Some(scratch) = gpu.scratch.as_ref() else {
+                return (slot, false);
+            };
+            (
+                gpu.vello,
+                dst_surf.texture.clone(),
+                src_surf.texture.clone(),
+                scratch.texture.clone(),
+                dst_surf.width,
+                dst_surf.height,
+            )
+        };
+        drop(slot);
+        let device = vello.device();
+        let queue = vello.queue();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vello-share-patch"),
+        });
+        if copy_full && dst != src {
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &dst_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: frame_w,
+                    height: frame_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        encoder.copy_texture_to_texture(
+            wgpu::ImageCopyTexture {
+                texture: &scratch_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyTexture {
+                texture: &dst_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let _submission = queue.submit([encoder.finish()]);
+        let done = vello.mark_submitted();
+        let ready = vello.wait_for_flag(&done, Duration::from_millis(500), is_stopped);
+        if ready && !is_stopped() {
+            vello_share::commit(dst);
+        }
+        (lock_gpu(), ready || is_stopped())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn forget_share(slot: &mut Slot) {
+        if let Some(gpu) = slot.gpu.as_mut() {
+            gpu.shared = false;
+            gpu.surfaces = [None, None];
+        }
+        SHARE_OFF.store(true, Ordering::Release);
+        // Leave the native images alive. Qt may still be sampling the last
+        // wrapped texture; release() destroys them after that wrapper is gone.
+        vello_share::block();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn import_surface(
+        device: &wgpu::Device,
+        ptr: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        // `from_ptr` borrows the texture ObjC already owns. Clone retains a
+        // second reference for wgpu, which releases it when the texture drops.
+        let borrowed = unsafe { metal::Texture::from_ptr(ptr.cast()) };
+        let owned = borrowed.clone();
+        std::mem::forget(borrowed);
+        let hal_tex = unsafe {
+            wgpu::hal::metal::Device::texture_from_raw(
+                owned,
+                wgpu::TextureFormat::Rgba8Unorm,
+                metal::MTLTextureType::D2,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            )
+        };
+        let texture = unsafe {
+            device.create_texture_from_hal::<Metal>(
+                hal_tex,
+                &wgpu::TextureDescriptor {
+                    label: Some("vello-iosurface"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_device(device: &wgpu::Device) -> Result<*mut c_void, String> {
+        unsafe {
+            device.as_hal::<Metal, _, _>(|dev| {
+                dev.map(|d| d.raw_device().lock().as_ptr() as *mut c_void)
+                    .ok_or_else(|| "not a metal device".to_string())
+            })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_texture(texture: &wgpu::Texture) -> Result<*mut c_void, String> {
+        unsafe {
+            texture.as_hal::<Metal, _, _>(|tex| {
+                tex.map(|t| t.raw_handle().as_ptr() as *mut c_void)
+                    .ok_or_else(|| "not a metal texture".to_string())
+            })
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_frame(gpu: &mut Gpu, width: u32, height: u32) {
+        if gpu
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.width == width && frame.height == height)
+        {
+            return;
+        }
+        let device = gpu.vello.device();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vello-frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vello-readback"),
+            size: u64::from(cs_engine::canvas::readback_stride(width)) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        gpu.frame = Some(FrameTarget {
+            width,
+            height,
+            texture,
+            view,
+            readback,
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[allow(deprecated)]
+    fn composite_patch(
+        slot: MutexGuard<'static, Slot>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> (MutexGuard<'static, Slot>, bool) {
+        let (vello, frame_tex, frame_buf, frame_w, frame_h, scratch_tex) = {
+            let Some(gpu) = slot.gpu.as_ref() else {
+                return (slot, false);
+            };
+            let Some(frame) = gpu.frame.as_ref() else {
+                return (slot, false);
+            };
+            let Some(scratch) = gpu.scratch.as_ref() else {
+                return (slot, false);
+            };
+            (
+                gpu.vello,
+                frame.texture.clone(),
+                frame.readback.clone(),
+                frame.width,
+                frame.height,
+                scratch.texture.clone(),
+            )
+        };
+        drop(slot);
+        let device = vello.device();
+        let queue = vello.queue();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vello-patch-copy"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::ImageCopyTexture {
+                texture: &scratch_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyTexture {
+                texture: &frame_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let _submission = queue.submit([encoder.finish()]);
+        readback(vello, &frame_tex, &frame_buf, frame_w, frame_h);
+        (lock_gpu(), true)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn readback(
+        vello: &VelloGpu,
+        texture: &wgpu::Texture,
+        buffer: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) {
+        let device = vello.device();
+        let queue = vello.queue();
+        let Some(image) = cs_engine::canvas::read_texture_until(
+            device, queue, texture, buffer, width, height, is_stopped,
+        ) else {
+            if !is_stopped() {
+                log_once("GPU readback failed");
+            }
+            return;
+        };
+        crate::image_frame::publish(
+            crate::image_frame::Slot::Canvas,
+            image,
+            crate::image_frame::View::device(),
+        );
+    }
+
+    fn log_ready(width: u32, height: u32, handoff: &str, adapter: &str) {
+        static HANDED: AtomicBool = AtomicBool::new(false);
+        if !HANDED.swap(true, Ordering::AcqRel) {
+            eprintln!("[vello] canvas ready ({width}x{height}, {handoff}, {adapter})");
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn log_share_fallback(msg: &str) {
+        if !SHARE_LOGGED.swap(true, Ordering::AcqRel) {
+            eprintln!("[vello] {msg}. Copying the frame instead.");
+        }
+    }
+
+    fn log_once(msg: &str) {
+        if !LOGGED.swap(true, Ordering::AcqRel) {
+            eprintln!("[vello] canvas unavailable: {msg}");
+        }
+    }
+}
