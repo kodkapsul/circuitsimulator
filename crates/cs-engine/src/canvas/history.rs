@@ -178,19 +178,30 @@ impl Canvas {
     where
         F: FnOnce(&mut crate::canvas::scene::Item) -> Result<ComponentChange, ()>,
     {
+        self.try_apply_property_result(uid, mutate)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn try_apply_property_result<F, E>(
+        &mut self,
+        uid: &str,
+        mutate: F,
+    ) -> Result<Option<Change>, E>
+    where
+        F: FnOnce(&mut crate::canvas::scene::Item) -> Result<ComponentChange, E>,
+    {
         let uid_s = uid.to_string();
         if self.scene.item_by_id(&uid_s).is_none() {
-            return Change::default();
+            return Ok(None);
         }
         let before = self.snapshot();
         self.dirty_item_now(&uid_s);
-        let produced = self
-            .scene
-            .item_by_id_mut(&uid_s)
-            .and_then(|it| mutate(it).ok());
-        let Some(change) = produced else {
-            return Change::default();
+        let Some(item) = self.scene.item_by_id_mut(&uid_s) else {
+            return Ok(None);
         };
+        let change = mutate(item)?;
         let spec = change.with_uid(&uid_s);
         if spec.undo {
             self.history.undo.push(before);
@@ -200,7 +211,7 @@ impl Canvas {
             }
             self.history.redo.clear();
         }
-        self.finish_component_change(spec)
+        Ok(Some(self.finish_component_change(spec)))
     }
 
     /// Apply flags after a mutation that already happened. Does not snapshot.

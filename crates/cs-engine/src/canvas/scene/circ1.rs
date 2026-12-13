@@ -300,6 +300,14 @@ impl Scene {
                         mcu.packages = packages;
                         mcu.package = pkg;
                     }
+                    if let Some((_, image)) = it
+                        .attrs
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("eeprom"))
+                    {
+                        mcu.set_prop_text("Eeprom", image)
+                            .map_err(|error| crate::Error::Parse(error.to_string()))?;
+                    }
                 }
                 Part::QemuDevice(qemu) => {
                     let mut view =

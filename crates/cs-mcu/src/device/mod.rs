@@ -72,12 +72,24 @@ pub struct Device {
     /// Delay last advertised to the circuit event queue.
     pub(crate) sched: u64,
     pub is_spinning: bool,
+    sleep_trace_enabled: bool,
+    sleep_trace_sink: Option<fn(&str)>,
 }
 
 /// Convenience alias for Device.
 pub type Mcu = Device;
 
 impl Device {
+    /// Enable or disable sleep transition diagnostics for this device.
+    pub fn set_sleep_trace_enabled(&mut self, enabled: bool) {
+        self.sleep_trace_enabled = enabled;
+    }
+
+    /// Route sleep diagnostics to a host sink instead of standard error.
+    pub fn set_sleep_trace_sink(&mut self, sink: Option<fn(&str)>) {
+        self.sleep_trace_sink = sink;
+    }
+
     pub fn usarts(&self) -> &[Usart] {
         &self.host.usarts
     }
@@ -664,6 +676,7 @@ impl Device {
         let host_low_start = data.reg_start;
         let host_reg_end = data.reg_end;
         let host_ram_end = data.ram_size.saturating_sub(1);
+        let sleep_mode = data.get_reg_bits("SM0,SM1,SM2");
         let mut dev = Self {
             id,
             core: desc.core,
@@ -706,6 +719,8 @@ impl Device {
                 wdt_reset_pending: false,
                 comps,
                 sleep_se,
+                sleep_mode,
+                power_down: false,
                 intosc_ircf,
                 intosc_clock_pins,
                 intosc_clkout_pin,
@@ -744,6 +759,8 @@ impl Device {
             bus_remain: None,
             sched: 0,
             is_spinning: false,
+            sleep_trace_enabled: step::trace_sleep(),
+            sleep_trace_sink: None,
         };
         if desc.freq > 0.0 {
             dev.force_freq(desc.freq);
@@ -956,6 +973,7 @@ impl Device {
         self.host.ports_dirty = true;
         self.host.periph_dirty = true;
         self.host.periph_elapsed = 0;
+        self.host.power_down = false;
         self.host.periph_next = u64::MAX;
         for p in &mut self.host.ports {
             p.reset();

@@ -49,6 +49,8 @@ pub struct CpuHost {
     pub wdt_reset_pending: bool,
     pub comps: Vec<Comparator>,
     pub sleep_se: RegBits,
+    pub sleep_mode: RegBits,
+    pub power_down: bool,
     pub intosc_ircf: RegBits,
     pub intosc_clock_pins: Vec<String>,
     pub intosc_clkout_pin: Option<String>,
@@ -129,29 +131,31 @@ impl CpuHost {
     /// Recompute cached earliest peripheral deadline from live peripheral timers.
     pub fn recompute_periph_next(&mut self) {
         let mut n = u64::MAX;
-        for t in &self.timers {
-            if t.running {
-                if let Some(r) = t.next_remain() {
+        if !self.power_down {
+            for t in &self.timers {
+                if t.running {
+                    if let Some(r) = t.next_remain() {
+                        n = n.min(r.max(1));
+                    }
+                }
+            }
+            for u in &self.usarts {
+                if let Some(r) = u.tx_remain {
+                    n = n.min(r.max(1));
+                }
+                if let Some(r) = u.rx_remain {
                     n = n.min(r.max(1));
                 }
             }
-        }
-        for u in &self.usarts {
-            if let Some(r) = u.tx_remain {
-                n = n.min(r.max(1));
+            for twi in &self.twis {
+                if let Some(r) = twi.remain_ps {
+                    n = n.min(r.max(1));
+                }
             }
-            if let Some(r) = u.rx_remain {
-                n = n.min(r.max(1));
-            }
-        }
-        for twi in &self.twis {
-            if let Some(r) = twi.remain_ps {
-                n = n.min(r.max(1));
-            }
-        }
-        for spi in &self.spis {
-            if let Some(r) = spi.remain_ps {
-                n = n.min(r.max(1));
+            for spi in &self.spis {
+                if let Some(r) = spi.remain_ps {
+                    n = n.min(r.max(1));
+                }
             }
         }
         for wdt in &self.wdts {
@@ -188,52 +192,54 @@ impl CpuHost {
         }
         self.periph_elapsed = 0;
         self.cbs_buf.clear();
-        for t in &mut self.timers {
-            if t.running {
-                t.advance(
-                    elapsed,
-                    &mut self.data,
-                    &mut self.interrupts,
-                    &mut self.ports,
-                    &mut self.cbs_buf,
-                );
+        if !self.power_down {
+            for t in &mut self.timers {
+                if t.running {
+                    t.advance(
+                        elapsed,
+                        &mut self.data,
+                        &mut self.interrupts,
+                        &mut self.ports,
+                        &mut self.cbs_buf,
+                    );
+                }
             }
-        }
-        for u in &mut self.usarts {
-            if u.tx_remain.is_some() {
-                u.advance_tx(
-                    elapsed,
-                    &mut self.data,
-                    &mut self.interrupts,
-                    &mut self.ports,
-                );
+            for u in &mut self.usarts {
+                if u.tx_remain.is_some() {
+                    u.advance_tx(
+                        elapsed,
+                        &mut self.data,
+                        &mut self.interrupts,
+                        &mut self.ports,
+                    );
+                }
+                if u.rx_remain.is_some() {
+                    u.advance_rx(elapsed, &mut self.data, &mut self.interrupts, &self.ports);
+                }
             }
-            if u.rx_remain.is_some() {
-                u.advance_rx(elapsed, &mut self.data, &mut self.interrupts, &self.ports);
+            for twi in &mut self.twis {
+                if twi.remain_ps.is_some()
+                    && twi.step_time(
+                        elapsed,
+                        &mut self.ports,
+                        &mut self.data,
+                        &mut self.interrupts,
+                    )
+                {
+                    self.ports_dirty = true;
+                }
             }
-        }
-        for twi in &mut self.twis {
-            if twi.remain_ps.is_some()
-                && twi.step_time(
-                    elapsed,
-                    &mut self.ports,
-                    &mut self.data,
-                    &mut self.interrupts,
-                )
-            {
-                self.ports_dirty = true;
-            }
-        }
-        for spi in &mut self.spis {
-            if spi.remain_ps.is_some()
-                && spi.advance(
-                    elapsed,
-                    &mut self.data,
-                    &mut self.interrupts,
-                    &mut self.ports,
-                )
-            {
-                self.ports_dirty = true;
+            for spi in &mut self.spis {
+                if spi.remain_ps.is_some()
+                    && spi.advance(
+                        elapsed,
+                        &mut self.data,
+                        &mut self.interrupts,
+                        &mut self.ports,
+                    )
+                {
+                    self.ports_dirty = true;
+                }
             }
         }
         for wdt in &mut self.wdts {

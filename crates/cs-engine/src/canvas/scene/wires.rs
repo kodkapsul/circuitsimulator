@@ -6,6 +6,12 @@ use crate::canvas::geom::Point;
 use crate::canvas::pin::{PIN_HIT_RADIUS, Pin};
 use crate::canvas::wire::{Wire, WireHit};
 
+#[derive(Clone, Debug)]
+pub enum WireTarget {
+    Pin(Pin, Point),
+    Wire(usize, Point),
+}
+
 /// Closest pin stem of `it` within [`PIN_HIT_RADIUS`]. Nodes paint a dot, not stems.
 pub(crate) fn item_pin_at(it: &super::item::Item, scene: Point) -> Option<Pin> {
     if it.is_node() {
@@ -133,6 +139,49 @@ impl Scene {
         self.wires.iter().any(Wire::drawing)
     }
 
+    pub fn wire_target(&self, scene: Point) -> Option<WireTarget> {
+        let target = self.hit_top(scene)?;
+        let (pin, node) = match target {
+            HitTarget::Pin { pin, .. } if !pin.unused => (Some(pin), None),
+            HitTarget::Body { index } if self.items[index].is_node() => {
+                (None, Some(&self.items[index]))
+            }
+            HitTarget::Wire { index, .. } => {
+                let point = self.wires[index].project_splice_point(scene)?.1;
+                return Some(WireTarget::Wire(index, point));
+            }
+            _ => return None,
+        };
+        let pin_ids: Vec<String> = match (&pin, node) {
+            (Some(pin), _) => vec![pin.id.clone()],
+            (_, Some(node)) => node.pins().into_iter().map(|pin| pin.id).collect(),
+            _ => return None,
+        };
+        let point = if let Some(node) = node {
+            node.position()
+        } else {
+            self.pin_scene(&pin.as_ref()?.id)?
+        };
+        if let Some(pin) = pin.filter(|pin| !self.pin_connected(&pin.id)) {
+            return Some(WireTarget::Pin(pin, point));
+        }
+        if let Some(node) = node {
+            if let Some(pin) = node
+                .pins()
+                .into_iter()
+                .find(|pin| !self.pin_connected(&pin.id))
+            {
+                return Some(WireTarget::Pin(pin, point));
+            }
+        }
+        self.wires.iter().enumerate().find_map(|(index, wire)| {
+            (wire.closed()
+                && (pin_ids.contains(&wire.start_pin)
+                    || wire.end_pin.as_ref().is_some_and(|id| pin_ids.contains(id))))
+            .then_some(WireTarget::Wire(index, point))
+        })
+    }
+
     pub fn draft_mut(&mut self) -> Option<&mut Wire> {
         self.wires.iter_mut().rev().find(|w| w.drawing())
     }
@@ -247,9 +296,15 @@ impl Scene {
     }
 
     pub fn cancel_wire(&mut self) -> bool {
+        let started_at_node = self
+            .wires
+            .iter()
+            .find(|wire| wire.drawing())
+            .and_then(|wire| self.find_item_for_pin(&wire.start_pin))
+            .is_some_and(|(item, _)| item.is_node());
         let before = self.wires.len();
         self.wires.retain(|w| w.closed());
-        let cleaned = self.cleanup_nodes();
+        let cleaned = started_at_node && self.cleanup_nodes();
         self.wires.len() != before || cleaned
     }
 
@@ -268,9 +323,43 @@ impl Scene {
                 self.pin_scene(&pin.id)
             }
             Some(HitTarget::Wire { index, .. }) => {
+                let wire = self.wires.get(index)?;
+                if wire.closed() && wire.is_bus == draft.is_bus {
+                    wire.project_splice_point(cursor).map(|(_, point)| point)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn draft_editor_snap_target(&self, cursor: Point) -> Option<Point> {
+        let draft = self.wires.iter().rev().find(|w| w.drawing())?;
+        let target = self.wire_target(cursor)?;
+        let point = match &target {
+            WireTarget::Pin(_, point) | WireTarget::Wire(_, point) => *point,
+        };
+        if draft
+            .points
+            .first()
+            .is_some_and(|start| start.distance(point) < 1e-6)
+        {
+            return None;
+        }
+        match target {
+            WireTarget::Pin(pin, point)
+                if !pin.unused
+                    && !self.pin_connected(&pin.id)
+                    && pin.id != draft.start_pin
+                    && self.pin_is_bus(&pin.id) == draft.is_bus =>
+            {
+                Some(point)
+            }
+            WireTarget::Wire(index, point) => {
                 let w = self.wires.get(index)?;
                 if w.closed() && w.is_bus == draft.is_bus {
-                    w.project_splice_point(cursor).map(|(_, pt)| pt)
+                    Some(point)
                 } else {
                     None
                 }
@@ -281,6 +370,15 @@ impl Scene {
 
     pub fn route_draft(&mut self, cursor: Point, shift: bool) -> bool {
         let snapped = self.draft_snap_target(cursor);
+        self.route_draft_to(cursor, shift, snapped)
+    }
+
+    pub fn route_editor_draft(&mut self, cursor: Point, shift: bool) -> bool {
+        let snapped = self.draft_editor_snap_target(cursor);
+        self.route_draft_to(cursor, shift, snapped)
+    }
+
+    fn route_draft_to(&mut self, cursor: Point, shift: bool, snapped: Option<Point>) -> bool {
         if let Some(w) = self.draft_mut() {
             match snapped {
                 Some(target) => w.route_end_exact(target, shift),

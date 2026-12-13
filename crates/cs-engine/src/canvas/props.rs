@@ -1,13 +1,43 @@
 //! Canvas component property editing, package pin geometry, linker and monitors.
 
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::path::{Path, PathBuf};
 
 use crate::canvas::drag::Drag;
 use crate::canvas::events::{Change, CursorKind};
 use crate::canvas::scene::{Item, Part};
 use crate::canvas::{Canvas, LinkMode, Rect};
-use crate::components::{ComponentChange, ShapeKind};
-use crate::{settings, subcircuit};
+use crate::components::{ComponentChange, PropError, ShapeKind};
+use crate::{settings, subcircuit, units};
+
+#[derive(Debug)]
+pub enum PropertyEditError {
+    MissingItem(String),
+    InvalidExposedProperty(String),
+    UnsupportedExposedProperty(String),
+    InvalidValue(PropError),
+}
+
+impl Display for PropertyEditError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::MissingItem(uid) => write!(f, "component '{uid}' not found"),
+            Self::InvalidExposedProperty(name) => {
+                write!(f, "cannot edit exposed property '{name}'")
+            }
+            Self::UnsupportedExposedProperty(name) => {
+                write!(
+                    f,
+                    "validated editing of exposed property '{name}' is not supported"
+                )
+            }
+            Self::InvalidValue(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for PropertyEditError {}
 
 fn item_monitor_names(it: &Item) -> Vec<String> {
     match &it.kind {
@@ -214,9 +244,62 @@ impl Canvas {
     }
 
     pub fn set_prop_text_for(&mut self, uid: &str, name: String, text: String) -> Change {
+        self.set_prop_text_for_impl(uid, name, text, false)
+            .unwrap_or_default()
+    }
+
+    /// Apply a component property with explicit validation errors.
+    /// Validated editing of subcircuit-exposed properties is not supported yet.
+    pub fn try_set_prop_text_for(
+        &mut self,
+        uid: &str,
+        name: String,
+        text: String,
+    ) -> Result<Change, PropertyEditError> {
+        self.set_prop_text_for_impl(uid, name, text, true)
+    }
+
+    fn set_prop_text_for_impl(
+        &mut self,
+        uid: &str,
+        name: String,
+        text: String,
+        validate_numeric: bool,
+    ) -> Result<Change, PropertyEditError> {
+        let item = self
+            .scene
+            .item_by_id(uid)
+            .ok_or_else(|| PropertyEditError::MissingItem(uid.to_string()))?;
+        if validate_numeric {
+            if let Some(row) = item.prop_rows().into_iter().find(|row| {
+                row.name
+                    .replace('_', "")
+                    .eq_ignore_ascii_case(&name.replace('_', ""))
+            }) {
+                let invalid = match row.kind {
+                    "double" => units::try_parse_si(&text, row.unit).is_none(),
+                    "int" | "uint" => text.trim().parse::<i64>().is_err(),
+                    _ => false,
+                };
+                if invalid {
+                    return Err(PropertyEditError::InvalidValue(PropError::Invalid {
+                        id: name,
+                        value: text,
+                    }));
+                }
+            }
+        }
         if let Some(rest) = name.strip_prefix("exposed:") {
-            if let Some((inner_id, prop_name)) = rest.split_once(':') {
-                let Some(update) = self.scene.item_by_id(uid).and_then(|it| match &it.kind {
+            if validate_numeric {
+                return Err(PropertyEditError::UnsupportedExposedProperty(name));
+            }
+            let (inner_id, prop_name) = rest
+                .split_once(':')
+                .ok_or_else(|| PropertyEditError::InvalidExposedProperty(name.clone()))?;
+            let update = self
+                .scene
+                .item_by_id(uid)
+                .and_then(|it| match &it.kind {
                     Part::Subcircuit(subc) => subcircuit::apply_exposed_item_prop(
                         &subc.nested_src,
                         inner_id,
@@ -224,48 +307,55 @@ impl Canvas {
                         &text,
                     ),
                     _ => None,
-                }) else {
-                    return Change::default();
-                };
-                self.push_undo();
-                if let Some(it) = self.scene.item_by_id_mut(uid) {
-                    if let Part::Subcircuit(subc) = &mut it.kind {
-                        subc.nested_src = update.updated_src;
-                        for (k, v) in update.persisted_changes {
-                            subc.exposed_overrides.insert((inner_id.to_string(), k), v);
-                        }
-                        if prop_name.eq_ignore_ascii_case("Program") {
-                            subc.program = text.clone();
-                        }
-                        subc.refresh_board_children();
+                })
+                .ok_or_else(|| PropertyEditError::InvalidExposedProperty(name.clone()))?;
+            self.push_undo();
+            if let Some(it) = self.scene.item_by_id_mut(uid) {
+                if let Part::Subcircuit(subc) = &mut it.kind {
+                    subc.nested_src = update.updated_src;
+                    for (k, v) in update.persisted_changes {
+                        subc.exposed_overrides.insert((inner_id.to_string(), k), v);
                     }
+                    if prop_name.eq_ignore_ascii_case("Program") {
+                        subc.program = text.clone();
+                    }
+                    subc.refresh_board_children();
                 }
-                let mut c = self.finish_component_change(ComponentChange::structural(uid));
-                c.props = true;
-                return c;
             }
+            let mut c = self.finish_component_change(ComponentChange::structural(uid));
+            c.props = true;
+            return Ok(c);
         }
         let circuit_dir = self
             .file_path
             .as_deref()
             .and_then(|cp| Path::new(cp).parent().map(Path::to_path_buf));
-        let mut c = self.apply_property_result(uid, |it| {
-            if let Part::Mcu(mcu) = &mut it.kind
-                && name.replace('_', "").eq_ignore_ascii_case("Program")
-                && mcu.mcu.firmware_dir.is_none()
-            {
-                mcu.mcu.firmware_dir = circuit_dir.clone();
-            }
-            let res = it.kind.set_prop_text(&name, &text).map_err(|_| ());
-            if res.is_ok() {
-                if let Part::Mcu(mcu) = &it.kind {
-                    if name.replace('_', "").eq_ignore_ascii_case("MainComp") {
-                        it.main_comp = mcu.is_main_comp;
+        let mut c = self
+            .try_apply_property_result(uid, |it| {
+                let mut assigned_firmware_dir = false;
+                if let Part::Mcu(mcu) = &mut it.kind
+                    && name.replace('_', "").eq_ignore_ascii_case("Program")
+                    && mcu.mcu.firmware_dir.is_none()
+                {
+                    mcu.mcu.firmware_dir = circuit_dir.clone();
+                    assigned_firmware_dir = circuit_dir.is_some();
+                }
+                let res = it.kind.set_prop_text(&name, &text);
+                if res.is_err() && assigned_firmware_dir {
+                    if let Part::Mcu(mcu) = &mut it.kind {
+                        mcu.mcu.firmware_dir = None;
                     }
                 }
-            }
-            res
-        });
+                if res.is_ok() {
+                    if let Part::Mcu(mcu) = &it.kind {
+                        if name.replace('_', "").eq_ignore_ascii_case("MainComp") {
+                            it.main_comp = mcu.is_main_comp;
+                        }
+                    }
+                }
+                res.map_err(PropertyEditError::InvalidValue)
+            })?
+            .ok_or_else(|| PropertyEditError::MissingItem(uid.to_string()))?;
         if name.replace('_', "").eq_ignore_ascii_case("ImageFile")
             && self.resolve_shape_image_for(uid)
         {
@@ -288,7 +378,7 @@ impl Canvas {
                 }
             }
         }
-        c
+        Ok(c)
     }
 
     pub fn set_prop_text(&mut self, name: String, text: String) -> Change {

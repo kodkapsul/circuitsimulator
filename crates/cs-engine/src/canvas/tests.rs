@@ -70,6 +70,53 @@ fn click_selects_and_empty_clears() {
 }
 
 #[test]
+fn interactive_press_bypasses_resize_handles() {
+    let mut c = Canvas::empty();
+    c.set_view_size(800.0, 600.0);
+    c.scene.add_touchpad(0.0, 0.0);
+    c.select_only(0);
+    let start = Point::new(119.0, -319.0);
+    assert!(c.hit_resize_handle(start).is_some());
+    assert!(c.mouse_press_interactive(start));
+    let target = item_of(&c, Point::new(150.0, -300.0));
+    c.mouse_move_interactive(target.x, target.y);
+    let Part::TouchPad(touch) = &c.scene.items()[0].kind else {
+        panic!("expected touchpad");
+    };
+    assert_eq!((touch.width, touch.height), (240, 320));
+    assert_eq!((touch.x_pos, touch.y_pos), (240, 20));
+    c.mouse_release(BUTTON_LEFT, target.x, target.y, 0);
+    let Part::TouchPad(touch) = &c.scene.items()[0].kind else {
+        panic!("expected touchpad");
+    };
+    assert_eq!((touch.width, touch.height), (240, 320));
+    assert_eq!((touch.x_pos, touch.y_pos), (-1, -1));
+}
+
+#[test]
+fn component_move_transition_releases_control_and_is_undoable() {
+    let mut c = Canvas::empty();
+    c.set_view_size(800.0, 600.0);
+    let id = c.scene.add_push(0.0, 0.0);
+    c.mark_saved();
+    assert!(c.mouse_press_interactive(Point::zero()));
+    assert!(matches!(&c.scene.item_by_id(&id).unwrap().kind, Part::Push(push) if push.pressed));
+    assert!(c.begin_component_move(Point::zero()));
+    assert!(matches!(&c.scene.item_by_id(&id).unwrap().kind, Part::Push(push) if !push.pressed));
+    let target = item_of(&c, Point::new(24.0, 16.0));
+    c.mouse_move(target.x, target.y, BUTTON_LEFT, 0);
+    c.mouse_release(BUTTON_LEFT, target.x, target.y, 0);
+    let item = c.scene.item_by_id(&id).unwrap();
+    assert_eq!((item.x, item.y), (24.0, 16.0));
+    assert!(c.can_undo());
+    c.undo();
+    assert!(!c.is_modified());
+    c.power_on();
+    assert!(!c.begin_component_move(Point::zero()));
+    c.power_off();
+}
+
+#[test]
 fn wheel_scroll_updates_last_scene_and_hover() {
     let mut c = Canvas::empty();
     c.set_view_size(800.0, 600.0);
@@ -564,6 +611,52 @@ fn click_pins_draws_a_wire() {
         c.scene.wires()[0].end_pin.as_deref(),
         Some("Resistor-2-lPin")
     );
+}
+
+#[test]
+fn routing_clicks_keep_the_last_corner_sliding_in_both_frontend_paths() {
+    for editor in [false, true] {
+        let mut canvas = Canvas::empty();
+        canvas.set_view_size(800.0, 600.0);
+        canvas.scene.add_default_resistor(-16.0, 0.0);
+        canvas.scene.add_default_resistor(96.0, 60.0);
+        canvas.mark_saved();
+        let original = canvas.to_circ1();
+        let start = item_of(&canvas, Point::zero());
+        if editor {
+            assert!(canvas.begin_wire_from(Point::zero()));
+        } else {
+            canvas.mouse_press(BUTTON_LEFT, start.x, start.y, 0);
+        }
+        canvas.mouse_release(BUTTON_LEFT, start.x, start.y, 0);
+        let corner = item_of(&canvas, Point::new(40.0, 0.0));
+        canvas.mouse_move(corner.x, corner.y, 0, 0);
+        canvas.mouse_press(BUTTON_LEFT, corner.x, corner.y, 0);
+        canvas.mouse_release(BUTTON_LEFT, corner.x, corner.y, 0);
+        let cursor = item_of(&canvas, Point::new(60.0, 32.0));
+        canvas.mouse_move(cursor.x, cursor.y, 0, 0);
+        assert_eq!(
+            canvas.scene.wires()[0].points,
+            vec![Point::zero(), Point::new(60.0, 0.0), Point::new(60.0, 32.0)],
+        );
+        let target = Point::new(80.0, 60.0);
+        if editor {
+            assert!(canvas.complete_wire_at(target, false).history);
+        } else {
+            let end = item_of(&canvas, target);
+            assert!(canvas.mouse_press(BUTTON_LEFT, end.x, end.y, 0).history);
+        }
+        assert!(!canvas.scene.drawing());
+        assert_eq!(
+            canvas.scene.wires()[0].points,
+            vec![Point::zero(), Point::new(80.0, 0.0), target,]
+        );
+        let saved = canvas.to_circ1();
+        canvas.undo();
+        assert_eq!(canvas.to_circ1(), original);
+        canvas.redo();
+        assert_eq!(canvas.to_circ1(), saved);
+    }
 }
 
 #[test]
@@ -2842,6 +2935,96 @@ fn test_auto_fit_centers_small_off_center_overflow_without_bloating_canvas() {
 }
 
 #[test]
+fn wiring_full_junctions_preserves_branches_and_cancel_restores_scene() {
+    let mut c = Canvas::empty();
+    let a = c.scene.add_node(40.0, 0.0);
+    let b = c.scene.add_node(160.0, 0.0);
+    for (node, x) in [(&a, 40.0), (&b, 160.0)] {
+        for i in 0..3 {
+            let id = c
+                .scene
+                .add_default_resistor(x - 40.0 + f64::from(i) * 32.0, 64.0);
+            let pin = format!("{id}-lPin");
+            let at = c.scene.pin_scene(&pin).unwrap();
+            c.scene
+                .connect_pins(&format!("{node}-{i}"), Point::new(x, 0.0), &pin, at);
+        }
+    }
+    let free = c.scene.add_default_resistor(240.0, 64.0);
+    let free_pin = format!("{free}-lPin");
+    let free_at = c.scene.pin_scene(&free_pin).unwrap();
+    let source = c.scene.add_fixed_volt(-80.0, 64.0, 5.0);
+    let source_pin = format!("{source}-outnod");
+    let source_at = c.scene.pin_scene(&source_pin).unwrap();
+    let resistor_pin = "Resistor-1-rPin";
+    let resistor_at = c.scene.pin_scene(resistor_pin).unwrap();
+    c.scene
+        .connect_pins(&source_pin, source_at, resistor_pin, resistor_at);
+    let original = c.to_circ1();
+    assert!(c.begin_wire_from(Point::new(40.0, 0.0)));
+    c.mouse_cancel();
+    assert_eq!(c.to_circ1(), original);
+    assert!(c.begin_wire_from(free_at));
+    assert!(c.complete_wire_at(Point::new(40.0, 0.0), false).history);
+    assert_eq!(c.scene.wires().len(), 9);
+    let mut circuit = c.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage(&free_pin).unwrap() - 5.0).abs() < 1e-5);
+    let attached = c.to_circ1();
+    let mut reloaded = Canvas::empty();
+    reloaded.load_circ1(&attached, None).unwrap();
+    assert_eq!(reloaded.to_circ1(), attached);
+    let mut circuit = reloaded.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage(&free_pin).unwrap() - 5.0).abs() < 1e-5);
+    c.undo();
+    assert_eq!(c.to_circ1(), original);
+    assert!(c.begin_wire_from(Point::new(40.0, 0.0)));
+    assert!(c.complete_wire_at(Point::new(160.0, 0.0), false).history);
+    assert!(!c.scene.drawing());
+    assert_eq!(c.scene.wires().len(), 10);
+    let mut circuit = c.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage("Resistor-4-lPin").unwrap() - 5.0).abs() < 1e-5);
+    let connected = c.to_circ1();
+    reloaded.load_circ1(&connected, None).unwrap();
+    assert_eq!(reloaded.to_circ1(), connected);
+    let mut circuit = reloaded.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage("Resistor-4-lPin").unwrap() - 5.0).abs() < 1e-5);
+    c.undo();
+    assert_eq!(c.to_circ1(), original);
+    c.redo();
+    assert_eq!(c.to_circ1(), connected);
+    c.undo();
+    let occupied = c.scene.pin_scene("Resistor-1-lPin").unwrap();
+    assert!(c.begin_wire_from(occupied));
+    assert!(c.complete_wire_at(free_at, false).history);
+    let mut circuit = c.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage(&free_pin).unwrap() - 5.0).abs() < 1e-5);
+    c.undo();
+    assert_eq!(c.to_circ1(), original);
+
+    let target = c
+        .scene
+        .wires()
+        .iter()
+        .filter(|wire| wire.start_pin.starts_with(&b))
+        .flat_map(|wire| wire.points.windows(2))
+        .map(|pair| Point::new((pair[0].x + pair[1].x) / 2.0, (pair[0].y + pair[1].y) / 2.0))
+        .find(|point| matches!(c.scene.hit_top(*point), Some(HitTarget::Wire { .. })))
+        .expect("visible wire segment");
+    assert!(c.begin_wire_from(Point::new(40.0, 0.0)));
+    assert!(c.complete_wire_at(target, false).history);
+    let mut circuit = c.scene.to_circuit();
+    circuit.solve().unwrap();
+    assert!((circuit.pin_voltage("Resistor-4-lPin").unwrap() - 5.0).abs() < 1e-5);
+    c.undo();
+    assert_eq!(c.to_circ1(), original);
+}
+
+#[test]
 fn test_drag_node_moves_connected_wires() {
     let src = include_str!("../../tests/fixtures/divider.sim1");
     let mut c = Canvas::empty();
@@ -4901,6 +5084,38 @@ fn stop_summary_reports_sim_time_wall_time_pause_and_target_speed() {
 }
 
 #[test]
+fn session_average_speed_excludes_pauses_and_includes_rebuilt_circuits() {
+    let mut c = Canvas::with_demo_divider();
+    let mut settings = c.circ_settings().clone();
+    settings.steps_ps = 500_000;
+    c.set_circ_settings(settings);
+    assert_eq!(c.circ_settings().speed_percent(), 50.0);
+    assert_eq!(c.simulation_average_speed_percent(), None);
+    c.power_on();
+    assert_eq!(c.simulation_average_speed_percent(), None);
+    c.pause_sim();
+    let now = Instant::now();
+    let session = c.sim_session.as_mut().unwrap();
+    session.started_at = now - Duration::from_secs(4);
+    session.paused_at = Some(now - Duration::from_millis(3900));
+    session.accumulated_sim_ps = 500_000_000_000;
+    assert_eq!(c.simulation_average_speed_percent(), None);
+    let session = c.sim_session.as_mut().unwrap();
+    session.paused_at = Some(now - Duration::from_secs(2));
+    session.paused_duration = Duration::from_secs(1);
+    c.running.as_mut().unwrap().circ_time = 500_000_000_001;
+    let speed = c.simulation_average_speed_percent().unwrap();
+    assert!((speed - 100.0).abs() < 1e-8);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(c.simulation_average_speed_percent(), Some(speed));
+    c.resume_sim();
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(c.simulation_average_speed_percent().unwrap() < speed);
+    c.power_off();
+    assert_eq!(c.simulation_average_speed_percent(), None);
+}
+
+#[test]
 fn stop_summary_reports_mcu_and_debug_session_details() {
     let mut c = Canvas::empty();
     assert!(c.scene_add_component_spec("mega328,MCU", Point::zero()));
@@ -4990,4 +5205,50 @@ fn stop_summary_reports_overloads_warnings_and_errors() {
         "expected error summary: {summary}"
     );
     c.power_off();
+}
+#[test]
+fn property_edit_reports_errors_and_preserves_undo() {
+    let mut canvas = Canvas::with_demo_divider();
+    let original = canvas.to_circ1();
+    let error = canvas
+        .try_set_prop_text_for("Resistor-1", "Resistance".into(), "not a value".into())
+        .unwrap_err();
+    assert!(matches!(error, PropertyEditError::InvalidValue(_)));
+    assert_eq!(canvas.to_circ1(), original);
+    assert!(!canvas.can_undo());
+    assert!(matches!(
+        canvas.try_set_prop_text_for("Resistor-1", "Resistance".into(), "1 V".into()),
+        Err(PropertyEditError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        canvas.try_set_prop_text_for("Resistor-1", "exposed:R:Value".into(), "1".into()),
+        Err(PropertyEditError::UnsupportedExposedProperty(_))
+    ));
+    assert!(matches!(
+        canvas.try_set_prop_text_for("missing", "Resistance".into(), "1 kΩ".into()),
+        Err(PropertyEditError::MissingItem(_))
+    ));
+    canvas
+        .try_set_prop_text_for("Resistor-1", "Resistance".into(), "2 kΩ".into())
+        .unwrap();
+    assert!(canvas.can_undo());
+    assert_ne!(canvas.to_circ1(), original);
+    canvas.undo();
+    assert_eq!(canvas.to_circ1(), original);
+
+    let gate = canvas.scene.add_and_gate(0.0, 40.0);
+    let before = canvas.to_circ1();
+    assert!(canvas.can_redo());
+    assert!(matches!(
+        canvas.try_set_prop_text_for(&gate, "NumInputs".into(), "2garbage".into()),
+        Err(PropertyEditError::InvalidValue(_))
+    ));
+    assert_eq!(canvas.to_circ1(), before);
+    assert!(canvas.can_redo());
+    canvas
+        .try_set_prop_text_for(&gate, "NumInputs".into(), "3".into())
+        .unwrap();
+    assert_ne!(canvas.to_circ1(), before);
+    canvas.undo();
+    assert_eq!(canvas.to_circ1(), before);
 }

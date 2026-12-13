@@ -914,8 +914,12 @@ const AVR_OC: &str = r#"
     <register name="EIMSK" addr="0x3D" reset="0" bits="INT0"/>
     <register name="EIFR" addr="0x3C" reset="0" bits="INTF0"/>
     <register name="TIFR0" addr="0x35" reset="0" bits="TOV0,OCF0A"/>
+    <register name="SMCR" addr="0x53" reset="0" bits="SE,SM0,SM1,SM2"/>
+    <register name="SPL" addr="0x5D" reset="0"/>
+    <register name="SPH" addr="0x5E" reset="0"/>
     <register name="TIMSK0" addr="0x6E" reset="0" bits="TOIE0,OCIE0A"/>
   </regblock>
+  <stack spreg="SPL,SPH" increment="post-dec"/>
   <port name="PORTB" pins="8" outreg="PORTB" dirreg="DDRB" inreg="PINB">
     <interrupt name="PCINT" mask="PCMSK"/>
     <extint name="INT0" pin="PORTB2" configbits="ISC00,ISC01"/>
@@ -926,6 +930,7 @@ const AVR_OC: &str = r#"
     <interrupt name="PCINT" enable="PCIE" flag="PCIF" vector="0x0006" clear="1"/>
     <interrupt name="INT0" enable="INT0" flag="INTF0" vector="0x0002" clear="1"/>
   </interrupts>
+  <sleep name="SLEEP" configregsA="SMCR"/>
   <timer name="TIMER0" type="800" configregsA="TCCR0A" configregsB="TCCR0B"
          counter="TCNT0" interrupt="TIM0_OVF" prescalers="0,1,8,64,256,1024,EXT_F,EXT_R"
          prselect="CS00,CS01,CS02">
@@ -1031,6 +1036,116 @@ fn avr_extint_rising_edge() {
         }
     }
     assert!(took, "INT0 rising should vector to 0x02, pc={}", d.pc());
+}
+
+#[test]
+fn avr_power_down_freezes_timer_until_low_level_wake() {
+    let mut d = avr_oc();
+    d.load_words(&[0x9588, 0xCFFF, 0xCFFF]);
+    d.set_pin_input("AVR-1-PORTB2", true);
+    d.poke_reg(0x53, 0x05);
+    d.poke_reg(0x69, 0);
+    d.poke_reg(0x3D, 1);
+    d.poke_reg(0x6E, 1);
+    d.poke_reg(0x5F, 0x80);
+    d.poke_reg(0x45, 1);
+    d.step_cpu();
+    assert_eq!(d.state, McuState::Sleeping);
+    let remaining = d.timer_remain_ps().unwrap();
+    for _ in 0..10 {
+        d.advance();
+    }
+    assert_eq!(d.state, McuState::Sleeping);
+    assert_eq!(d.timer_remain_ps(), Some(remaining));
+    assert_eq!(d.ram(0x35) & 1, 0);
+    d.set_pin_input("AVR-1-PORTB2", false);
+    d.advance();
+    assert_eq!(d.state, McuState::Running);
+    assert_eq!(d.pc(), 0x02);
+    for _ in 0..300 {
+        d.advance();
+    }
+    assert_ne!(d.ram(0x35) & 1, 0, "timer must resume after wake");
+}
+
+#[test]
+fn avr_power_down_defers_pending_timer_interrupt_until_woken() {
+    let mut d = avr_oc();
+    d.load_words(&[0x9588, 0xCFFF, 0x9518]);
+    d.poke_reg(0x5D, 0xFF);
+    d.set_pin_input("AVR-1-PORTB2", true);
+    d.poke_reg(0x53, 5);
+    d.poke_reg(0x69, 0);
+    d.poke_reg(0x3D, 1);
+    d.poke_reg(0x6E, 1);
+    d.poke_reg(0x5F, 0x80);
+    let timer = d.host.interrupts.get("TIM0_OVF").unwrap();
+    d.host.interrupts.raise(timer, &mut d.host.data);
+    d.step_cpu();
+    assert_eq!(d.state, McuState::Sleeping);
+    d.set_pin_input("AVR-1-PORTB2", false);
+    d.advance();
+    assert_eq!(d.pc(), 2);
+    d.set_pin_input("AVR-1-PORTB2", true);
+    for _ in 0..10 {
+        d.advance();
+        if d.pc() == 0x20 {
+            return;
+        }
+    }
+    panic!("pending timer interrupt was lost after wake");
+}
+
+#[test]
+fn avr_power_down_does_not_wake_on_edge_triggered_int0() {
+    let mut d = avr_oc();
+    d.load_words(&[0x9588, 0xCFFF, 0xCFFF]);
+    d.set_pin_input("AVR-1-PORTB2", false);
+    d.poke_reg(0x53, 5);
+    d.poke_reg(0x69, 3);
+    d.poke_reg(0x3D, 1);
+    d.poke_reg(0x5F, 0x80);
+    d.step_cpu();
+    d.set_pin_input("AVR-1-PORTB2", true);
+    d.advance();
+    assert_eq!(d.state, McuState::Sleeping);
+}
+
+#[test]
+fn avr_power_down_wakes_on_pin_change_interrupt() {
+    let mut d = avr_oc();
+    d.load_words(&[0x9588, 0xCFFF]);
+    d.poke_reg(0x53, 5);
+    d.poke_reg(0x40, 1);
+    d.poke_reg(0x16, 1);
+    d.poke_reg(0x5F, 0x80);
+    d.set_pin_input("AVR-1-PORTB0", false);
+    d.step_cpu();
+    assert_eq!(d.state, McuState::Sleeping);
+    d.set_pin_input("AVR-1-PORTB0", true);
+    d.advance();
+    assert_eq!(d.state, McuState::Running);
+    assert_eq!(d.pc(), 6);
+}
+
+#[test]
+fn avr_idle_sleep_still_wakes_on_timer_overflow() {
+    let mut d = avr_oc();
+    d.load_words(&[0x9588, 0xCFFF]);
+    d.poke_reg(0x53, 1);
+    d.poke_reg(0x6E, 1);
+    d.poke_reg(0x5F, 0x80);
+    d.poke_reg(0x45, 1);
+    d.step_cpu();
+    assert_eq!(d.state, McuState::Sleeping);
+    for _ in 0..10 {
+        d.advance();
+        if d.state == McuState::Running {
+            assert_eq!(d.pc(), 0x20);
+            return;
+        }
+    }
+    panic!("idle sleep did not wake on timer overflow");
 }
 
 const PIC_CCP: &str = r#"

@@ -1,10 +1,12 @@
 //! Circuit simulation unit and integration test suite.
 
 use super::*;
+use crate::canvas::Canvas;
 use crate::digital::{BcdToDecState, CounterState, DacState, FunctionState, PinMode};
 use crate::elements::pins::seven_segment_die_count;
 use crate::elements::{Comp, Kind, LedState};
 use crate::subcircuit::SubcSearch;
+use cs_mcu::{Device, McuState};
 
 fn approx(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-6, "{a} != {b}");
@@ -1338,6 +1340,60 @@ const PIC14_MCU: &str = r#"
 "#;
 
 #[test]
+fn mcu_pins_only_join_matrix_groups_through_external_components() {
+    let dev = cs_mcu::Device::from_xml("PIC14-1", PIC14_MCU).unwrap();
+    let mut c = Circuit::new();
+    c.add_mcu("PIC14-1", dev)
+        .add_fixed_volt("V0", 5.0)
+        .add_fixed_volt("V1", 3.0)
+        .add_fixed_volt("V2", 2.0)
+        .add_resistor("R", 1000.0)
+        .connect("PIC14-1-PORTA0", "V0-outnod")
+        .connect("PIC14-1-PORTA1", "V1-outnod")
+        .connect("PIC14-1-PORTA2", "V2-outnod")
+        .connect("PIC14-1-PORTA2", "R-lPin")
+        .connect("PIC14-1-PORTA3", "R-rPin");
+    c.solve().unwrap();
+
+    assert_eq!(c.matrix.group_sizes(), vec![2]);
+    assert_eq!(c.matrix.single_count(), 2);
+    for (pin, expected) in [("PORTA0", 5.0), ("PORTA1", 3.0), ("PORTA2", 2.0)] {
+        approx(c.pin_voltage(&format!("PIC14-1-{pin}")).unwrap(), expected);
+    }
+    let mcu = c.components.iter().find(|c| c.id == "PIC14-1").unwrap();
+    let Kind::Mcu(mcu) = &mcu.kind else {
+        panic!("expected MCU");
+    };
+    let pin = mcu.pins.iter().find(|p| p.id.ends_with("PORTA3")).unwrap();
+    let (source_v, conductance) = pin.norton();
+    let input_v = c.pin_voltage("PIC14-1-PORTA2").unwrap();
+    let expected = (input_v / 1000.0 + source_v * conductance) / (1.0 / 1000.0 + conductance);
+    approx(c.pin_voltage("PIC14-1-PORTA3").unwrap(), expected);
+}
+
+#[test]
+fn mcu_drives_separate_matrix_groups() {
+    let mut dev = cs_mcu::Device::from_xml("PIC14-1", PIC14_MCU).unwrap();
+    dev.load_words(&[0x1683, 0x0185, 0x1283, 0x3001, 0x0085, 0x2805]);
+    let mut c = Circuit::new();
+    c.add_mcu("PIC14-1", dev)
+        .add_resistor("R0", 10_000.0)
+        .add_resistor("R1", 10_000.0)
+        .add_fixed_volt("V0", 0.0)
+        .add_fixed_volt("V1", 0.0)
+        .connect("PIC14-1-PORTA0", "R0-lPin")
+        .connect("R0-rPin", "V0-outnod")
+        .connect("PIC14-1-PORTA1", "R1-lPin")
+        .connect("R1-rPin", "V1-outnod");
+    c.solve().unwrap();
+    assert_eq!(c.matrix.group_sizes(), vec![2, 2]);
+
+    c.run_ps(10_000_000).unwrap();
+    assert!(logic_high(c.pin_voltage("PIC14-1-PORTA0").unwrap()));
+    assert!(logic_low(c.pin_voltage("PIC14-1-PORTA1").unwrap()));
+}
+
+#[test]
 fn pic14_drives_porta0_through_resistor() {
     let mut dev = cs_mcu::Device::from_xml("PIC14-1", PIC14_MCU).unwrap();
     // BSF STATUS,RP0; CLRF TRISA; BCF STATUS,RP0; MOVLW 1; MOVWF PORTA; GOTO 5
@@ -1399,6 +1455,209 @@ const AVR_MCU: &str = r#"
   <port name="PORTB" pins="8" outreg="PORTB" dirreg="DDRB" inreg="PINB"/>
 </mcu>
 "#;
+
+const AVR_SLEEP_MCU: &str = r#"
+<mcu core="AVR" data="256" prog="64" progword="2" inst_cycle="1" freq="1000000">
+  <regblock start="0" end="0x6F" streg="SREG">
+    <register name="PINB" addr="0x23" reset="0"/>
+    <register name="DDRB" addr="0x24" reset="0"/>
+    <register name="PORTB" addr="0x25" reset="0"/>
+    <register name="EIFR" addr="0x3C" reset="0" bits="INTF0"/>
+    <register name="EIMSK" addr="0x3D" reset="0" bits="INT0"/>
+    <register name="SMCR" addr="0x53" reset="0" bits="SE,SM0,SM1,SM2"/>
+    <register name="SPL" addr="0x5D" reset="0"/>
+    <register name="SPH" addr="0x5E" reset="0"/>
+    <register name="SREG" addr="0x5F" reset="0" bits="C,Z,N,V,S,H,T,I"/>
+    <register name="WDTCSR" addr="0x60" reset="0" bits="WDP0,WDP1,WDP2,WDE,WDCE,WDP3,WDIE,WDIF"/>
+    <register name="EICRA" addr="0x69" reset="0" bits="ISC00,ISC01"/>
+  </regblock>
+  <stack spreg="SPL,SPH" increment="post-dec"/>
+  <port name="PORTB" pins="8" outreg="PORTB" dirreg="DDRB" inreg="PINB">
+    <extint name="INT0" pin="PORTB2" configbits="ISC00,ISC01"/>
+  </port>
+  <interrupts enable="I">
+    <interrupt name="INT0" enable="INT0" flag="INTF0" vector="0x0002" clear="1"/>
+    <interrupt name="WDT" enable="WDIE" flag="WDIF" vector="0x000C"/>
+  </interrupts>
+  <sleep name="SLEEP" configregsA="SMCR"/>
+  <wdt name="WDT00" configregsA="WDTCSR" interrupt="WDT"/>
+</mcu>
+"#;
+
+#[test]
+fn paused_button_pulses_do_not_wake_sleeping_avr_on_resume() {
+    let mut canvas = Canvas::empty();
+    let first = canvas.scene.add_push(0.0, 0.0);
+    let second = canvas.scene.add_push(100.0, 0.0);
+    let mut device = Device::from_xml("AVR-1", AVR_SLEEP_MCU).unwrap();
+    device.load_words(&[0x9588, 0xCFFE, 0xCFFF]);
+    let mut circuit = Circuit::new();
+    circuit
+        .add_mcu("AVR-1", device)
+        .add_fixed_volt("V", 5.0)
+        .add_resistor("R", 10_000.0)
+        .add_ground("G");
+    for id in [&first, &second] {
+        circuit
+            .add_comp(Comp {
+                id: id.clone(),
+                kind: canvas
+                    .scene
+                    .item_by_id(id)
+                    .unwrap()
+                    .to_element_kind()
+                    .unwrap(),
+            })
+            .connect(format!("{id}-lPin0"), "AVR-1-PORTB2")
+            .connect(format!("{id}-rPin0"), "G-Gnd");
+    }
+    circuit
+        .connect("V-outnod", "R-lPin")
+        .connect("R-rPin", "AVR-1-PORTB2");
+    circuit.solve().unwrap();
+    let Kind::Mcu(mcu) = &mut circuit.comp_mut("AVR-1").unwrap().kind else {
+        panic!("MCU missing");
+    };
+    mcu.device.poke_reg(0x5D, 0xFF);
+    mcu.device.poke_reg(0x53, 1);
+    mcu.device.poke_reg(0x69, 2);
+    mcu.device.poke_reg(0x3D, 1);
+    mcu.device.poke_reg(0x5F, 0x80);
+    circuit.run_ps(100_000_000).unwrap();
+    assert!(circuit.pin_voltage("AVR-1-PORTB2").unwrap() > 4.0);
+    let Kind::Mcu(mcu) = &circuit.comp("AVR-1").unwrap().kind else {
+        panic!("MCU missing");
+    };
+    assert_eq!(mcu.device.state, McuState::Sleeping);
+
+    canvas.running = Some(circuit);
+    canvas.sim_running = true;
+    canvas.pause_sim_deferred();
+    for id in [&first, &first, &second] {
+        canvas.set_push_state(id, true);
+        assert!(canvas.scene.item_by_id(id).unwrap().pressed());
+        assert!(
+            canvas
+                .running
+                .as_ref()
+                .unwrap()
+                .pin_voltage("AVR-1-PORTB2")
+                .unwrap()
+                > 4.0
+        );
+        canvas.set_push_state(id, false);
+    }
+    canvas.resume_sim();
+    let circuit = canvas.running.as_mut().unwrap();
+    circuit.run_ps(2_000_000_000).unwrap();
+    let Kind::Mcu(mcu) = &circuit.comp("AVR-1").unwrap().kind else {
+        panic!("MCU missing");
+    };
+    assert_eq!(mcu.device.state, McuState::Sleeping);
+
+    canvas.pause_sim_deferred();
+    canvas.set_push_state(&first, true);
+    canvas.resume_sim();
+    let circuit = canvas.running.as_mut().unwrap();
+    circuit.run_ps(2_000_000_000).unwrap();
+    let Kind::Mcu(mcu) = &circuit.comp("AVR-1").unwrap().kind else {
+        panic!("MCU missing");
+    };
+    assert_eq!(mcu.device.state, McuState::Running);
+    canvas.set_push_state(&first, false);
+    canvas.power_off();
+}
+
+#[test]
+fn sleeping_avr_wakes_on_low_level_button_interrupt() {
+    let mut device = cs_mcu::Device::from_xml("AVR-1", AVR_SLEEP_MCU).unwrap();
+    device.load_words(&[0x9588, 0xCFFE, 0x9518]);
+    let mut c = Circuit::new();
+    c.add_mcu("AVR-1", device)
+        .add_fixed_volt("V", 5.0)
+        .add_resistor("R", 10_000.0)
+        .add_switch("SW", false)
+        .add_ground("G")
+        .connect("V-outnod", "R-lPin")
+        .connect("R-rPin", "AVR-1-PORTB2")
+        .connect("AVR-1-PORTB2", "SW-pinP0")
+        .connect("SW-switch0pinN", "G-Gnd");
+    c.solve().unwrap();
+    if let Kind::Mcu(m) = &mut c.comp_mut("AVR-1").unwrap().kind {
+        m.device.poke_reg(0x5D, 0xFF);
+        m.device.poke_reg(0x53, 5);
+        m.device.poke_reg(0x69, 0);
+        m.device.poke_reg(0x3D, 1);
+        m.device.poke_reg(0x5F, 0x80);
+    }
+    c.run_ps(100_000_000).unwrap();
+    let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+        panic!("MCU missing")
+    };
+    assert_eq!(m.device.state, cs_mcu::McuState::Sleeping);
+    for _ in 0..2 {
+        c.set_switch("SW", true);
+        c.update().unwrap();
+        assert!(c.pin_voltage("AVR-1-PORTB2").unwrap() < 0.1);
+        c.run_ps(2_000_000_000).unwrap();
+        let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+            panic!("MCU missing")
+        };
+        assert_eq!(m.device.state, cs_mcu::McuState::Running);
+        assert!(c.events.peek_time().unwrap() <= c.circ_time + 4_000_000);
+        c.set_switch("SW", false);
+        c.update().unwrap();
+        assert!(c.pin_voltage("AVR-1-PORTB2").unwrap() > 4.0);
+        let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+            panic!("MCU missing")
+        };
+        assert!(
+            m.device
+                .gpio_pins()
+                .find(|p| p.name.ends_with("PORTB2"))
+                .unwrap()
+                .inp_state
+        );
+        c.run_ps(2_000_000_000).unwrap();
+        let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+            panic!("MCU missing")
+        };
+        assert_eq!(m.device.state, cs_mcu::McuState::Sleeping);
+    }
+}
+
+#[test]
+fn sleeping_avr_keeps_watchdog_events_scheduled() {
+    let mut device = cs_mcu::Device::from_xml("AVR-1", AVR_SLEEP_MCU).unwrap();
+    let mut program = [0; 13];
+    program[0] = 0x9588;
+    program[12] = 0xCFFF;
+    device.load_words(&program);
+    let mut c = Circuit::new();
+    c.add_mcu("AVR-1", device)
+        .add_resistor("R", 10_000.0)
+        .add_ground("G")
+        .connect("AVR-1-PORTB0", "R-lPin")
+        .connect("R-rPin", "G-Gnd");
+    c.solve().unwrap();
+    if let Kind::Mcu(m) = &mut c.comp_mut("AVR-1").unwrap().kind {
+        m.device.poke_reg(0x53, 5);
+        m.device.poke_reg(0x5F, 0x80);
+        m.device.poke_reg(0x60, 0x18);
+        m.device.poke_reg(0x60, 0x40);
+    }
+    c.run_ps(1_000_000_000).unwrap();
+    let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+        panic!("MCU missing")
+    };
+    assert_eq!(m.device.state, cs_mcu::McuState::Sleeping);
+    c.run_ps(20_000_000_000).unwrap();
+    let Kind::Mcu(m) = &c.comp_mut("AVR-1").unwrap().kind else {
+        panic!("MCU missing")
+    };
+    assert_eq!(m.device.state, cs_mcu::McuState::Running);
+    assert_eq!(m.device.pc(), 12);
+}
 
 #[test]
 fn avr_drives_portb0_through_resistor() {

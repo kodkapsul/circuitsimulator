@@ -119,12 +119,14 @@ impl Device {
                     }
                 }
                 self.host.flush_peripherals();
-                for t in &mut self.host.timers {
-                    t.clock_pin_changed(
-                        &mut self.host.ports,
-                        &mut self.host.data,
-                        &mut self.host.interrupts,
-                    );
+                if !self.host.power_down {
+                    for t in &mut self.host.timers {
+                        t.clock_pin_changed(
+                            &mut self.host.ports,
+                            &mut self.host.data,
+                            &mut self.host.interrupts,
+                        );
+                    }
                 }
                 for u in &mut self.host.usarts {
                     u.rx_pin_changed(&self.host.ports);
@@ -229,12 +231,14 @@ impl Device {
                     }
                 }
                 self.host.flush_peripherals();
-                for t in &mut self.host.timers {
-                    t.clock_pin_changed(
-                        &mut self.host.ports,
-                        &mut self.host.data,
-                        &mut self.host.interrupts,
-                    );
+                if !self.host.power_down {
+                    for t in &mut self.host.timers {
+                        t.clock_pin_changed(
+                            &mut self.host.ports,
+                            &mut self.host.data,
+                            &mut self.host.interrupts,
+                        );
+                    }
                 }
                 for u in &mut self.host.usarts {
                     u.rx_pin_changed(&self.host.ports);

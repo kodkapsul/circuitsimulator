@@ -637,6 +637,11 @@ impl Circuit {
         self.volts_buf = self.nodes.iter().map(|node| node.volt).collect();
         let mut connections = vec![Vec::new(); n];
         for c in &self.components {
+            // MCU pins stamp independent Norton sources, not conductances
+            // between GPIO nodes.
+            if matches!(&c.kind, Kind::Mcu(_)) {
+                continue;
+            }
             let mut comp_nodes = Vec::with_capacity(4);
             for p in c.pin_ids() {
                 if let Some(&node_idx) = self.pin_net.get(&p) {

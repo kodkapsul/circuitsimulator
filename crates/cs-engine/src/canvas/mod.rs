@@ -51,6 +51,7 @@ pub use geom::{Point, Rect, map_local, map_rect, map_scene, snap_to_grid4, to_gr
 pub use image_buf::ImageBuf;
 pub use pin::{PIN_HIT_RADIUS, Pin, PinDirection, PinGeom};
 pub use place::PlaceKind;
+pub use props::PropertyEditError;
 pub use scene::{
     CanvasOverflowInfo, Item, LabelAxisX, LabelAxisY, LabelDetent, LabelDetentAxes,
     LabelDetentSlot, Part, PropGroup, PropRow, Scene, resistor_hit_rect, resistor_selection_rect,
@@ -165,6 +166,8 @@ pub struct Canvas {
     pub(crate) hovered_resize_handle: Option<(usize, ResizeCorner)>,
     pub(crate) sim_running: bool,
     pub(crate) sim_paused: bool,
+    pub(crate) defer_paused_component_updates: bool,
+    pub(crate) paused_component_updates_pending: bool,
     pub(crate) pin_volts: std::collections::HashMap<String, f64>,
     pub(crate) wire_currents: std::collections::HashMap<String, f64>,
     pub(crate) pin_directions: std::collections::HashMap<String, PinDirection>,
@@ -206,6 +209,7 @@ pub struct Canvas {
     pub(crate) la_view_h: f64,
     pub(crate) history: History,
     pub(crate) pending: Option<Snapshot>,
+    pub(crate) wire_start_scene: Option<Scene>,
     pub(crate) clipboard: Option<(String, Point)>,
     pub(crate) prop_uid: Option<String>,
     pub(crate) prop_open: bool,
@@ -289,6 +293,8 @@ impl Canvas {
             hovered_resize_handle: None,
             sim_running: false,
             sim_paused: false,
+            defer_paused_component_updates: false,
+            paused_component_updates_pending: false,
             pin_volts: std::collections::HashMap::new(),
             wire_currents: std::collections::HashMap::new(),
             pin_directions: std::collections::HashMap::new(),
@@ -326,6 +332,7 @@ impl Canvas {
             la_view_h: 0.0,
             history: History::new(),
             pending: None,
+            wire_start_scene: None,
             clipboard: None,
             prop_uid: None,
             prop_open: false,

@@ -1,6 +1,10 @@
 //! Clock stepping, instruction execution, event scheduling, frequency timing, and interrupt handling.
 
+use std::env;
+use std::sync::OnceLock;
+
 use super::{Cpu, Device, McuState};
+use crate::desc::CoreKind;
 use crate::port;
 
 /// Optional debug break/step filter evaluated inside [`Device::advance_batch`]
@@ -53,6 +57,19 @@ fn matches_break_pc(break_pcs: &[u32], pc: u32) -> bool {
         false
     } else {
         break_pcs.binary_search(&pc).is_ok()
+    }
+}
+
+pub(super) fn trace_sleep() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env::var_os("CS_TRACE_MCU_SLEEP").is_some_and(|value| value == "1"))
+}
+
+fn emit_sleep_trace(sink: Option<fn(&str)>, message: std::fmt::Arguments<'_>) {
+    if let Some(sink) = sink {
+        sink(&message.to_string());
+    } else {
+        eprintln!("{message}");
     }
 }
 
@@ -150,7 +167,23 @@ impl Device {
 
     #[inline(always)]
     fn dispatch_interrupts(&mut self) {
-        let vector = self.host.interrupts.run(&mut self.host.data);
+        let host = &mut self.host;
+        let vector = if host.power_down {
+            let ports = &host.ports;
+            let wdts = &host.wdts;
+            host.interrupts.run_filtered(&mut host.data, |idx| {
+                wdts.iter().any(|wdt| wdt.interrupt_index() == Some(idx))
+                    || ports.iter().any(|port| {
+                        port.interrupt == Some(idx)
+                            || port
+                                .pins
+                                .iter()
+                                .any(|pin| pin.ext_int == Some(idx) && pin.ext_int_trigger == 0)
+                    })
+            })
+        } else {
+            host.interrupts.run(&mut host.data)
+        };
         if let Some(vec) = vector {
             self.take_interrupt(u32::from(vec));
         }
@@ -159,6 +192,28 @@ impl Device {
     fn take_interrupt(&mut self, vector: u32) {
         self.is_spinning = false;
         if self.state == McuState::Sleeping {
+            if self.host.power_down {
+                self.host.flush_peripherals();
+                self.host.power_down = false;
+                self.host.periph_dirty = true;
+            }
+            if self.sleep_trace_enabled {
+                let name = self
+                    .host
+                    .interrupts
+                    .ints
+                    .iter()
+                    .find(|interrupt| u32::from(interrupt.vector) == vector)
+                    .map(|interrupt| interrupt.name.as_str())
+                    .unwrap_or("unknown");
+                emit_sleep_trace(
+                    self.sleep_trace_sink,
+                    format_args!(
+                        "MCU {}: wake interrupt {name}, vector={vector:#x}, return_pc={:#x}",
+                        self.id, self.host.pc
+                    ),
+                );
+            }
             self.state = McuState::Running;
         }
         let Device { cpu, host, .. } = self;
@@ -390,6 +445,8 @@ impl Device {
                 host,
                 bank_from_status,
                 state,
+                sleep_trace_enabled,
+                sleep_trace_sink,
                 ..
             } = self;
             match cpu {
@@ -431,6 +488,33 @@ impl Device {
                 let sleep_allowed = host.sleep_se.mask == 0
                     || (host.data.get(host.sleep_se.reg_addr) & host.sleep_se.mask) != 0;
                 if sleep_allowed {
+                    if *sleep_trace_enabled {
+                        if host.sleep_se.mask == 0 {
+                            emit_sleep_trace(
+                                *sleep_trace_sink,
+                                format_args!("MCU {}: sleep, next_pc={:#x}", self.id, host.pc),
+                            );
+                        } else {
+                            emit_sleep_trace(
+                                *sleep_trace_sink,
+                                format_args!(
+                                    "MCU {}: sleep, next_pc={:#x}, sleep_config={:#04x}",
+                                    self.id,
+                                    host.pc,
+                                    host.data.get(host.sleep_se.reg_addr)
+                                ),
+                            );
+                        }
+                    }
+                    if self.core == CoreKind::Avr
+                        && host.sleep_mode.mask != 0
+                        && host.sleep_mode.reg_addr == host.sleep_se.reg_addr
+                        && host.sleep_mode.val(host.data.get(host.sleep_mode.reg_addr)) == 2
+                    {
+                        host.flush_peripherals();
+                        host.power_down = true;
+                        host.periph_dirty = true;
+                    }
                     *state = McuState::Sleeping;
                 }
             }
@@ -487,11 +571,13 @@ impl Device {
     }
 
     pub fn timer_remain_ps(&self) -> Option<u64> {
-        self.host
-            .timers
-            .first()
-            .and_then(|t| t.remain_ps)
-            .map(|r| r.saturating_sub(self.host.periph_elapsed))
+        self.host.timers.first().and_then(|t| t.remain_ps).map(|r| {
+            if self.host.power_down {
+                r
+            } else {
+                r.saturating_sub(self.host.periph_elapsed)
+            }
+        })
     }
 
     pub fn irq_global(&self) -> u8 {

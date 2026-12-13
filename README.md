@@ -188,16 +188,142 @@ Use `--no-default-features` when building to omit native audio and serial access
 
 ### Experimental Qt-free viewer
 
-The separate `cs-egui` prototype opens a read-only circuit view:
+The separate `cs-egui` prototype opens a circuit view:
 
 ```sh
 cargo run -p cs-egui -- path/to/circuit.sim1
 ```
 
+You can also start it without a file and enter a circuit path or drop a circuit
+file onto the window. Failed loads leave the current circuit unchanged.
+
 It uses the same wgpu device for Vello and egui and displays the GPU texture
-without a CPU readback. Zoom buttons are available, but editing and simulation
-controls are not implemented. This prototype does not replace the Qt app and
-has not been benchmarked against it.
+without a CPU readback. Use the wheel to pan vertically, Ctrl/Cmd+wheel to zoom at
+the pointer, or drag with the middle mouse button to pan in both directions.
+Horizontal wheel and touchpad scrolling do not pan the canvas. Zoom buttons are also
+available. Run, Pause, Resume and Stop control a simulation on a separate
+thread; the scene is updated as the simulation advances. The displayed average
+speed is simulated time divided by active wall-clock time since the session
+started (including initialization but excluding pauses); 100% means real time.
+The average appears after 500 ms of active time, and the target comes from the
+circuit settings.
+Controls remain interactive while paused, but their electrical changes are
+solved only on resume. A button pressed and released during a pause therefore
+does not generate a deferred pulse; a control still held on resume takes effect.
+During simulation,
+left-click pushbuttons and switches to operate them; a pushbutton stays pressed
+until released. Drag-supported controls, such as the KY-023 joystick and touchpad,
+can also be operated. While the simulation is running or paused, Shift+wheel
+adjusts a control under the pointer without panning; Ctrl/Cmd+wheel still zooms.
+Click the canvas to focus keyboard shortcuts for keypads and components with
+assigned keys; changing focus releases held keys. Keys that egui does not report
+as key events (such as the numeric keypad's multiply key) and IME text input are
+not supported as component shortcuts. When stopped, click a component or wire
+to select it, then use Delete/Backspace or the Delete button to remove it.
+Drag from empty canvas space to select a rectangular region. Components and
+wires intersecting the rectangle are selected. Drag a selected component body
+or selected wire to move the group, or press Delete to remove it. Attached wires
+remain connected during moves; deleting components also removes their attached
+wires. Right-clicking a selected group preserves its selection.
+Right-click a component for copy, cut, remove, properties, rotation and mirror
+commands. Ctrl+C/X copies or cuts the selected component, and Ctrl+V pastes it
+at the canvas pointer while the copied circuit is still on the system clipboard.
+The copied selection is available until another circuit is opened.
+Right-click empty canvas space for Paste, Undo (Ctrl+Z) and Redo (Ctrl+Y).
+Menu Paste uses the application's copied selection and places it at the
+right-click position.
+Copying and cutting individual wires are not supported. Right-click a wire to
+remove it.
+Ctrl+E opens properties; Ctrl+R and Ctrl+Shift+R rotate clockwise and
+counterclockwise; Ctrl+L mirrors across the vertical axis and Ctrl+Shift+L across
+the horizontal axis.
+Deleting a component also removes its attached wires. Drag a component body to
+move it; attached wires remain connected. A control may activate on press and
+is released when the drag begins. Wire segments and corners can also be dragged
+while their ends remain connected; the cursor indicates the drag direction.
+To draw a wire, click a pin or junction, click empty space to add corners, then
+click a pin, junction or existing wire to connect. Hold Shift for diagonal
+routing; press Escape to cancel. An orthogonal routing click fixes the last
+segment's axis, not both coordinates of the corner: the corner can still slide
+along that segment until the next turn is confirmed. Diagonal clicks fix their
+endpoint. Shift-click or Shift-drag a junction to select
+or move it instead of drawing. Wires cannot start directly from another wire.
+Undo restores moves, deletions and completed wires. Adding new components from a
+palette is not yet implemented. Components, wires and their properties cannot be edited while
+running or paused.
+Live controls only change the simulation's runtime state. When stopped,
+double-click a component to edit its available properties in a child window.
+Text edits require Enter or Apply; changes are used by the next simulation.
+Undo and Redo are available while stopped. Save writes the current `.circ1` or
+`.sim1` file only if it has not changed on disk; Save As creates a new file
+in the same directory to preserve relative file references. Unsaved changes
+are confirmed before opening another circuit or closing the application.
+Save writes in place, so a failed write may leave a partially written file.
+The properties window closes when simulation starts; no component-property
+hover popup is shown. Subcircuit-exposed properties are not yet supported.
+
+The Console button shows or hides the simulation log. It displays the latest
+1,000 entries from the shared simulation logger, with a Clear button; messages
+continue to be written to the terminal.
+
+The MCU monitor button opens a read-only view of the first simulated MCU's
+status bits, program counter, named registers, RAM, flash and EEPROM. The PC
+can be displayed in program words or bytes; Flash can follow the PC. It
+refreshes while open, including when paused. Memory and registers are not
+available for every device (such as QEMU). Use the Registers tab to add or
+remove named registers in the Watch tab. Watches are kept while stopping and
+restarting the same circuit, but are cleared when a circuit is opened and are
+not saved between application sessions. Arbitrary expressions and source
+variables are not yet supported.
+
+The simulation runs from the loaded circuit's source in a separate canvas.
+On stop, EEPROM from top-level MCUs with Save EEPROM enabled is retained in
+the circuit; Save or Save As writes it to the file. Opening another circuit
+or closing the window stops simulation first and prompts for unsaved changes.
+Other runtime state is discarded. Running a circuit may still change external
+files or use external devices; use copies when needed.
+This prototype does not replace the Qt app and has not been benchmarked against it.
+
+For MCU sleep/wake diagnostics, set `CS_TRACE_MCU_SLEEP=1` before launching.
+Transitions and the interrupt vector appear in the simulation console and in
+the terminal. Diagnostics remain disabled by default.
+
+AVR power-down sleep freezes the modeled synchronous timers and serial clocks;
+low-level external interrupts, pin-change interrupts and watchdog interrupts
+can wake it. Other AVR sleep modes and wake sources are not fully modeled.
+
+### Simulation tick benchmark
+
+Measure the engine's existing canvas simulation tick without Qt or rendering:
+
+```sh
+cargo run --release -p cs-engine --example bench_canvas -- path/to/circuit.sim1 200 5
+```
+
+The optional numbers are measured and warmup ticks. The report includes tick
+latency percentiles and simulated time per wall second with ticks run back to
+back. This is not a GUI FPS or Qt-versus-egui comparison. Record the circuit,
+settings, build, machine and workload when comparing runs. The engine's stop
+summary includes warmup; the benchmark measurements exclude it.
+The report also counts ticks above the configured frame interval and the
+engine's internal solver budget. These are tick wall times, not proof that
+the solver itself used its full budget or that a GUI frame was missed.
+
+The benchmark runs the circuit, including MCU/QEMU and host I/O where configured.
+Use disposable circuit and data copies if external devices or writable files
+must not be affected.
+
+For static full-frame Vello rendering without a window or simulation:
+
+```sh
+cargo run --release -p cs-engine --example bench_render -- path/to/circuit.sim1 100 5
+```
+
+The optional arguments are measured and warmup frames. It reports CPU scene
+recording, submission, and wall time through GPU completion at 1280x720, DPR 1.
+Frames are serialized; completion includes scheduling and polling overhead,
+not GPU timestamps. It excludes GUI presentation, partial redraw, and simulation,
+so it cannot by itself compare Qt and egui or predict interactive FPS.
 
 ---
 

@@ -4,6 +4,7 @@ use std::mem;
 
 use crate::canvas::drag::{AxisDetentState, Drag, WireEditMode};
 use crate::canvas::geom::to_grid as snap_point;
+use crate::canvas::scene::wires::WireTarget;
 use crate::canvas::scene::{HitTarget, LabelAxisX, LabelAxisY, Part};
 use crate::canvas::wire::WireHit;
 use crate::canvas::{Canvas, Point, Rect};
@@ -173,8 +174,115 @@ impl Change {
 }
 
 impl Canvas {
+    /// Begin a wire from a pin or junction, splitting an occupied connection.
+    pub fn begin_wire_from(&mut self, scene: Point) -> bool {
+        if self.sim_running || self.scene.drawing() {
+            return false;
+        }
+        let hit = self.scene.hit_top(scene);
+        let valid = match hit {
+            Some(HitTarget::Pin { ref pin, .. }) => !pin.unused,
+            Some(HitTarget::Body { index }) => self.scene.items()[index].is_node(),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        let Some(target) = self.scene.wire_target(scene) else {
+            return false;
+        };
+        let before = self.scene.clone();
+        let snapshot = self.snapshot();
+        let started = match target {
+            WireTarget::Pin(pin, at) => self.start_wire(&pin, at),
+            WireTarget::Wire(index, at) => self.splice_and_start(index, at),
+        };
+        if started {
+            self.wire_start_scene = Some(before);
+            self.pending = Some(snapshot);
+            self.drag = Drag::Wire {
+                add_corner_on_release: false,
+            };
+        }
+        started
+    }
+
+    /// Complete a draft on a pin, junction, or existing wire.
+    pub fn complete_wire_at(&mut self, scene: Point, shift: bool) -> Change {
+        let mut c = Change::default();
+        let Some(draft) = self.scene.wires().iter().find(|wire| wire.drawing()) else {
+            return c;
+        };
+        if self.scene.draft_editor_snap_target(scene).is_none() {
+            return c;
+        }
+        let draft_pin = draft.start_pin.clone();
+        let draft_bus = draft.is_bus;
+        let completed = match self.scene.wire_target(scene) {
+            Some(WireTarget::Pin(pin, at))
+                if pin.id != draft_pin && self.scene.pin_is_bus(&pin.id) == draft_bus =>
+            {
+                self.close_wire(&pin, at, shift)
+            }
+            Some(WireTarget::Wire(index, at)) if self.scene.wires()[index].is_bus == draft_bus => {
+                self.splice_and_close(index, at, shift)
+            }
+            _ => false,
+        };
+        if completed {
+            self.wire_start_scene = None;
+            self.drag = Drag::None;
+            c.history = self.commit_pending();
+            c.wires = true;
+            c.items = true;
+            c.merge(self.refresh_sim());
+            c.merge(self.update_hover(scene, 0));
+        }
+        c
+    }
+
     pub fn cmd(mods: u32) -> bool {
         mods & (MOD_CTRL | MOD_META) != 0
+    }
+
+    /// Begin a component control interaction without starting an edit.
+    pub fn mouse_press_interactive(&mut self, scene: Point) -> bool {
+        self.last_click_interacted = false;
+        let Some(HitTarget::Body { index }) = self.scene.hit_top(scene) else {
+            return false;
+        };
+        let item = &self.scene.items()[index];
+        if !item.kind.hit_interactive(item.map_scene(scene)) {
+            return false;
+        }
+        self.last_item = self.viewport.map_from_circuit(scene);
+        self.last_scene = scene;
+        self.cursor_moved = true;
+        self.begin_item_press(index, scene, false, true);
+        self.last_click_interacted
+    }
+
+    /// Begin moving the body under the original press, cancelling any live control press.
+    pub fn begin_component_move(&mut self, scene: Point) -> bool {
+        if self.sim_running {
+            return false;
+        }
+        let Some(HitTarget::Body { index }) = self.scene.hit_top(scene) else {
+            return false;
+        };
+        self.mouse_cancel();
+        if !self.scene.items()[index].selected {
+            self.select_only(index);
+        }
+        let origin = snap_point(scene);
+        self.pending = Some(self.snapshot());
+        self.drag = Drag::Move {
+            last_scene: origin,
+            origin,
+            index,
+            press_pos: scene,
+        };
+        true
     }
 
     /// Select and drag the part under the cursor. Used for the body and for a
@@ -620,6 +728,15 @@ impl Canvas {
             }
         }
         c
+    }
+
+    /// Move an active component control without moving or editing the circuit.
+    pub fn mouse_move_interactive(&mut self, item_x: f64, item_y: f64) -> Change {
+        if matches!(self.drag, Drag::Interact { .. }) {
+            self.mouse_move(item_x, item_y, BUTTON_LEFT, 0)
+        } else {
+            Change::default()
+        }
     }
 
     pub fn mouse_move(&mut self, item_x: f64, item_y: f64, _buttons: u32, mods: u32) -> Change {
@@ -1073,14 +1190,8 @@ impl Canvas {
         } else {
             pixel_dx
         };
-        if let Some(id) = self.wheel_component_at(scene, delta) {
-            let (val, text, wiper) = if let Some(item) = self.scene.item_by_id(&id) {
-                (item.source_value(), item.val_label_text(), item.wiper())
-            } else {
-                (0.0, String::new(), 0.0)
-            };
-            self.last_wheel_item = Some((id.clone(), val, text, wiper));
-            return self.finish_component_change(ComponentChange::continuous(&id));
+        if let Some(change) = self.wheel_interactive(scene, delta) {
+            return change;
         }
         let (dx, dy) = if pixel_dx == 0.0 && pixel_dy == 0.0 {
             (angle_dx / 120.0 * 24.0, angle_dy / 120.0 * 24.0)
@@ -1093,6 +1204,18 @@ impl Canvas {
         }
         let cur = self.viewport.center();
         self.set_center(cur.x - dx / z, cur.y - dy / z)
+    }
+
+    /// Adjust a component control at a circuit coordinate without panning.
+    pub fn wheel_interactive(&mut self, scene: Point, delta: f64) -> Option<Change> {
+        let id = self.wheel_component_at(scene, delta)?;
+        let (val, text, wiper) = if let Some(item) = self.scene.item_by_id(&id) {
+            (item.source_value(), item.val_label_text(), item.wiper())
+        } else {
+            (0.0, String::new(), 0.0)
+        };
+        self.last_wheel_item = Some((id.clone(), val, text, wiper));
+        Some(self.finish_component_change(ComponentChange::continuous(&id)))
     }
 
     pub fn pinch_zoom(&mut self, factor: f64, item_x: f64, item_y: f64) -> Change {
@@ -1114,6 +1237,11 @@ impl Canvas {
             .items()
             .iter()
             .any(|it| it.kind.owns_key_shortcut(ch))
+    }
+
+    /// Send a character to component controls without invoking editor shortcuts.
+    pub fn component_key_press(&mut self, key: i32, ch: char) -> Change {
+        self.dispatch_component_key_press(key, ch)
     }
 
     /// Whether the canvas is in a neutral state where a bare single-key

@@ -321,6 +321,11 @@ impl Canvas {
     }
 
     pub(crate) fn cancel_wire(&mut self) -> bool {
+        if let Some(scene) = self.wire_start_scene.take() {
+            self.scene = scene;
+            self.dirty.mark_full();
+            return true;
+        }
         let draft = self.draft_wire_ids();
         self.dirty_draft_wire_now();
         if !self.scene.cancel_wire() {
@@ -334,7 +339,12 @@ impl Canvas {
 
     pub(crate) fn route_draft(&mut self, cursor: Point, shift: bool) -> bool {
         self.dirty_draft_wire_now();
-        if !self.scene.route_draft(cursor, shift) {
+        let routed = if self.wire_start_scene.is_some() {
+            self.scene.route_editor_draft(cursor, shift)
+        } else {
+            self.scene.route_draft(cursor, shift)
+        };
+        if !routed {
             return false;
         }
         self.dirty_draft_wire_now();

@@ -9,6 +9,7 @@ use cs_mcu::{CoreKind, Device, McuDesc, McuState};
 
 use crate::debug::DebugSession;
 use crate::digital::{IoPin, PinAction, PinMode};
+use crate::logging;
 use crate::package::{Package, PkgPin, convert_package, select_package};
 use crate::script::ScriptCpu;
 use crate::subcircuit::SubcSearch;
@@ -225,7 +226,8 @@ pub fn format_u8_watch(v: u8) -> String {
 }
 
 impl McuComp {
-    pub fn from_device(device: Device) -> Self {
+    pub fn from_device(mut device: Device) -> Self {
+        device.set_sleep_trace_sink(Some(|message| logging::log_sim(message)));
         let vdd = device.vdd;
         let mut pins = Vec::new();
         for g in device.gpio_pins() {

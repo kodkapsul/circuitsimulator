@@ -66,9 +66,50 @@ impl SimSession {
             self.paused_duration = self.paused_duration.saturating_add(paused_at.elapsed());
         }
     }
+
+    fn elapsed(&self, now: Instant) -> (Duration, Duration) {
+        let wall = now.saturating_duration_since(self.started_at);
+        let paused = self.paused_duration.saturating_add(
+            self.paused_at
+                .map(|at| now.saturating_duration_since(at))
+                .unwrap_or_default(),
+        );
+        (wall, paused)
+    }
+}
+
+fn average_speed_percent(simulated_ps: u64, active_wall: Duration) -> Option<f64> {
+    if simulated_ps == 0 || active_wall.is_zero() {
+        return None;
+    }
+    Some((simulated_ps as f64 / 1e12 / active_wall.as_secs_f64()) * 100.0)
 }
 
 impl Canvas {
+    fn session_simulated_ps(&self) -> u64 {
+        let current = self
+            .running
+            .as_ref()
+            .map(|c| c.circ_time.saturating_sub(1))
+            .unwrap_or(0);
+        self.sim_session
+            .as_ref()
+            .map(|s| s.accumulated_sim_ps.saturating_add(current))
+            .unwrap_or(current)
+    }
+
+    /// Session-average speed as a percentage of real time, excluding pauses.
+    /// Returns None until at least 500 ms of active time has elapsed.
+    pub fn simulation_average_speed_percent(&self) -> Option<f64> {
+        let session = self.sim_session.as_ref()?;
+        let (wall, paused) = session.elapsed(Instant::now());
+        let active = wall.saturating_sub(paused);
+        if active < Duration::from_millis(500) {
+            return None;
+        }
+        average_speed_percent(self.session_simulated_ps(), active)
+    }
+
     pub fn power_on(&mut self) -> Change {
         if self.board_layout.is_some() {
             self.exit_board_layout();
@@ -89,6 +130,8 @@ impl Canvas {
         self.sim_session = Some(SimSession::start(debug_active, debug_target_uid));
         self.sim_running = true;
         self.sim_paused = false;
+        self.defer_paused_component_updates = false;
+        self.paused_component_updates_pending = false;
         let mut circuit = self.scene.to_circuit();
         circuit.slope_steps = crate::settings::get().slope_steps;
         circuit.debug_target_mcu = self.active_sim_mcu_id();
@@ -168,6 +211,33 @@ impl Canvas {
         }
     }
 
+    /// Pause while deferring component-triggered circuit solves until resume.
+    pub fn pause_sim_deferred(&mut self) -> Change {
+        let change = self.pause_sim();
+        if self.sim_running && self.sim_paused {
+            self.defer_paused_component_updates = true;
+        }
+        change
+    }
+
+    fn finish_paused_component_updates(&mut self) -> Change {
+        self.defer_paused_component_updates = false;
+        if !std::mem::take(&mut self.paused_component_updates_pending) {
+            return Change::default();
+        }
+        let Some(circuit) = self.running.as_mut() else {
+            let error = "Cannot apply paused component updates: no running circuit";
+            logging::log_sim(error);
+            self.sim_error = Some(error.into());
+            return Change {
+                sim: true,
+                ..Change::default()
+            };
+        };
+        let result = circuit.re_solve();
+        self.publish_solution(result)
+    }
+
     /// Resume paused simulation.
     pub fn resume_sim(&mut self) -> Change {
         if !self.sim_running || !self.sim_paused {
@@ -181,10 +251,12 @@ impl Canvas {
             DebugSession::global().resume();
         }
         self.resume_qemu();
-        Change {
+        let mut change = Change {
             sim: true,
             ..Change::default()
-        }
+        };
+        change.merge(self.finish_paused_component_updates());
+        change
     }
 
     /// Resume the simulation tick loop for a debugger step without calling
@@ -199,10 +271,12 @@ impl Canvas {
             sess.record_resume();
         }
         self.resume_qemu();
-        Change {
+        let mut change = Change {
             sim: true,
             ..Change::default()
-        }
+        };
+        change.merge(self.finish_paused_component_updates());
+        change
     }
 
     /// Toggle pause state of the running simulation.
@@ -235,6 +309,8 @@ impl Canvas {
         }
         self.sim_running = false;
         self.sim_paused = false;
+        self.defer_paused_component_updates = false;
+        self.paused_component_updates_pending = false;
         self.sim_session = None;
         self.running = None;
         self.pin_volts.clear();
@@ -430,6 +506,10 @@ impl Canvas {
                             let sim_id = subc.child_sim_id(id, &ch.inner_id);
                             if let Some(kind) = ch.part.to_element_kind() {
                                 if circuit.update_component_kind(&sim_id, &kind) {
+                                    if self.defer_paused_component_updates {
+                                        self.paused_component_updates_pending = true;
+                                        return Change::default();
+                                    }
                                     let r = circuit.re_solve();
                                     return self.publish_solution(r);
                                 }
@@ -444,6 +524,10 @@ impl Canvas {
                             }
                         }
                         if any {
+                            if self.defer_paused_component_updates {
+                                self.paused_component_updates_pending = true;
+                                return Change::default();
+                            }
                             let r = circuit.re_solve();
                             return self.publish_solution(r);
                         }
@@ -457,6 +541,10 @@ impl Canvas {
                         return self.refresh_sim();
                     }
                     if circuit.update_component_kind(id, &kind) {
+                        if self.defer_paused_component_updates {
+                            self.paused_component_updates_pending = true;
+                            return Change::default();
+                        }
                         let r = circuit.re_solve();
                         return self.publish_solution(r);
                     }
@@ -2993,27 +3081,14 @@ impl Canvas {
         let mut lines = vec!["Simulation stopped".to_string()];
 
         // 1. Simulation time, wall-clock duration, and average speed.
-        let current_sim_ps = self
-            .running
-            .as_ref()
-            .map(|c| c.circ_time.saturating_sub(1))
-            .unwrap_or(0);
-        let total_sim_ps = self
-            .sim_session
-            .as_ref()
-            .map(|s| s.accumulated_sim_ps.saturating_add(current_sim_ps))
-            .unwrap_or(current_sim_ps);
+        let total_sim_ps = self.session_simulated_ps();
 
         let mut time_parts = vec![format!(
             "Sim time: {}",
             format_sim_duration_ps(total_sim_ps)
         )];
         if let Some(sess) = self.sim_session.as_ref() {
-            let wall_total = sess.started_at.elapsed();
-            let mut paused_total = sess.paused_duration;
-            if let Some(paused_at) = sess.paused_at {
-                paused_total = paused_total.saturating_add(paused_at.elapsed());
-            }
+            let (wall_total, paused_total) = sess.elapsed(Instant::now());
             let active_wall = wall_total.saturating_sub(paused_total);
             if paused_total >= Duration::from_millis(1) {
                 time_parts.push(format!(
@@ -3024,9 +3099,7 @@ impl Canvas {
             } else {
                 time_parts.push(format!("Wall time: {}", format_wall_duration(wall_total)));
             }
-            if total_sim_ps > 0 && active_wall.as_secs_f64() > 0.0 {
-                let sim_s = total_sim_ps as f64 / 1e12;
-                let avg_speed = (sim_s / active_wall.as_secs_f64()) * 100.0;
+            if let Some(avg_speed) = average_speed_percent(total_sim_ps, active_wall) {
                 let target_speed = self.scene.settings().speed_percent();
                 if (target_speed - 100.0).abs() > 0.05 {
                     time_parts.push(format!(

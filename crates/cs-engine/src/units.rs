@@ -396,9 +396,72 @@ pub fn parse_si(val: &str, default_unit: &str) -> f64 {
     n * si_multiplier(unit)
 }
 
+/// Parse SI input without treating malformed or non-finite numbers as zero.
+pub fn try_parse_si(val: &str, default_unit: &str) -> Option<f64> {
+    fn valid_unit(unit: &str, default_unit: &str) -> bool {
+        let base = base_unit_for(default_unit);
+        if unit.is_empty() || unit == base || unit == default_unit.trim() {
+            return true;
+        }
+        if unit == "%" {
+            return base.is_empty() || base == "%";
+        }
+        for prefix in [
+            "p", "P", "n", "N", "u", "U", "µ", "μ", "m", "k", "K", "M", "G", "g", "T", "t", "r",
+            "R", "meg", "Meg", "MEG",
+        ] {
+            if let Some(rest) = unit.strip_prefix(prefix) {
+                if rest.is_empty() || (!base.is_empty() && rest == base) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let val = val.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(value) = parse_shorthand_si(val) {
+        let numeric = val.trim_end_matches(|c: char| !c.is_ascii_digit());
+        let suffix = val[numeric.len()..].trim();
+        let base = base_unit_for(default_unit);
+        return (value.is_finite() && (suffix.is_empty() || suffix == base)).then_some(value);
+    }
+    let (number, unit) = split_number_and_unit(val);
+    if !valid_unit(unit, default_unit) {
+        return None;
+    }
+    let number: f64 = number.parse().ok()?;
+    let multiplier = if unit.is_empty() {
+        si_multiplier(default_unit.trim())
+    } else if unit == "m" && default_unit.trim() != "m" {
+        1e-3
+    } else if unit == "%" {
+        1.0
+    } else {
+        si_multiplier(unit)
+    };
+    let value = number * multiplier;
+    value.is_finite().then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_si_input_rejects_bad_numbers_and_units() {
+        for value in ["1 kΩ", "4k7", "4k7 Ω", "1e-3", "0", "10k"] {
+            assert_eq!(try_parse_si(value, "Ω"), Some(parse_si(value, "Ω")));
+        }
+        for value in ["", "invalid", "2 wrong", "4k7wrong", "1e", "NaN", "1e309"] {
+            assert_eq!(try_parse_si(value, "Ω"), None, "{value}");
+        }
+        assert_eq!(try_parse_si("50%", "%"), Some(50.0));
+        assert_eq!(try_parse_si("50%", "Ω"), None);
+    }
 
     #[test]
     fn prefixes() {

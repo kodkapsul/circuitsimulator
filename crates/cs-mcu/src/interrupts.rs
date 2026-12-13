@@ -292,6 +292,14 @@ impl Interrupts {
     /// C++ `Interrupts::runInterrupts`. Returns the vector to `INTERRUPT`.
     #[inline]
     pub fn run(&mut self, data: &mut DataSpace) -> Option<u16> {
+        self.run_filtered(data, |_| true)
+    }
+
+    pub(crate) fn run_filtered(
+        &mut self,
+        data: &mut DataSpace,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<u16> {
         if !self.reti && (self.enabled == 0 || self.pending.is_empty()) {
             return None;
         }
@@ -317,9 +325,10 @@ impl Interrupts {
         if self.enabled == 0 {
             return None;
         }
-        let Some(&pending) = self.pending.first() else {
+        let Some(position) = self.pending.iter().position(|&index| eligible(index)) else {
             return None;
         };
+        let pending = self.pending[position];
         if let Some(active) = self.active {
             if self.ints[pending].priority > self.ints[active].priority {
                 self.running.push(active);
@@ -327,7 +336,7 @@ impl Interrupts {
                 return None;
             }
         }
-        self.pending.remove(0);
+        self.pending.remove(position);
         self.active = Some(pending);
         self.write_global_flag(data, 0);
         let vector = self.ints[pending].vector;

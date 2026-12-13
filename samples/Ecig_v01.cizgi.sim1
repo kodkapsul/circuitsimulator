@@ -1,0 +1,188 @@
+<circuit version="1.0.0" rev="0" stepSize="1000000" stepsPS="459876" NLsteps="100000" reaStep="1000000" animate="0" anicurr="0" ansi="0" width="3200" height="2400" >
+<item itemtype="Ssd1306" CircId="Ssd1306-3" Color="White" Width="128" Height="32" Rotate="true" Control_Code="60" Frequency="100 kHz" Pos="212,-344" ShowId="true" idLabPos="-66.0034,-47.8101" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-4" Resistance="10 kΩ" ShowBands="true" Pos="-116,-108" rotation="-90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,5.09055" />
+<item itemtype="Battery" CircId="Battery-5" Voltage="4 V" Resistance="1 mΩ" Pos="-140,-136" hflip="-1" idLabPos="-18,-22" valLabPos="-10,10" />
+<item itemtype="Battery" CircId="Battery-6" Voltage="4 V" Resistance="1 mΩ" Pos="-92,-136" hflip="-1" idLabPos="-18,-22" valLabPos="-10,10" />
+<item itemtype="Resistor" CircId="Resistor-13" Resistance="10 kΩ" ShowBands="true" Pos="-116,-56" rotation="-90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,5.09055" />
+<item itemtype="Resistor" CircId="Resistor-14" Resistance="10 kΩ" ShowBands="true" Pos="-68,-108" rotation="-90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,5.09055" />
+<item itemtype="Resistor" CircId="Resistor-15" Resistance="4.7 kΩ" ShowBands="true" Pos="-68,-56" rotation="-90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,5.09055" />
+<item itemtype="Ground" CircId="Ground-16" Pos="-164,-108" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Ground" CircId="Ground-17" Pos="88,-116" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Push" CircId="Push-20" NormClose="false" Poles="1" Key="" ShowButton="false" Pos="-4,-380" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Ground" CircId="Ground-21" Pos="-92,-12" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-28" Name="PIL1" IsBus="false" Pos="-104,-80" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-30" Name="SDA" IsBus="false" Pos="172,-300" rotation="-90" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-33" Name="PIL2" IsBus="false" Pos="-60,-80" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-39" Name="SCL" IsBus="false" Pos="164,-300" rotation="-90" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-44" Name="IO3" IsBus="false" Pos="-256,-352" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-45" Name="IO4" IsBus="false" Pos="-256,-344" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Mcu" CircId="mega328-48" Device="mega328" MainComp="false" Frequency="8 MHz" ForceFreq="true" Program=".pio/build/nanoatmega328/firmware.hex" AutoLoad="true" SavePgm="false" Pgm="" LogicSymbol="false" Package="1- mega328_DIP" SaveEepr="true" eeprom="0,0,64,65," RstEnabled="true" ExtOsc="false" WdtEnabled="false" ClkOut="false" Pos="-236,-392" idLabPos="0,-20" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-50" Name="IO2" IsBus="false" Pos="-256,-360" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-51" Name="IO8" IsBus="false" Pos="-256,-280" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-52" Name="IO9" IsBus="false" Pos="-188,-280" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-53" Name="AD0" IsBus="false" Pos="-188,-344" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-54" Name="AD1" IsBus="false" Pos="-188,-352" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-55" Name="AD2" IsBus="false" Pos="-188,-360" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-56" Name="AD4" IsBus="false" Pos="-188,-376" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-57" Name="AD5" IsBus="false" Pos="-188,-384" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-58" Name="FIRE" IsBus="false" Pos="-268,-232" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-59" Name="IO2" IsBus="false" Pos="-288,-232" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-60" Name="UP" IsBus="false" Pos="-268,-220" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-61" Name="IO3" IsBus="false" Pos="-288,-220" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-62" Name="DOWN" IsBus="false" Pos="-268,-208" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-63" Name="IO4" IsBus="false" Pos="-288,-208" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-64" Name="IO8" IsBus="false" Pos="-288,-192" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-65" Name="SENSE_EN" IsBus="false" Pos="-268,-192" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-66" Name="IO9" IsBus="false" Pos="-288,-180" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-67" Name="PWM" IsBus="false" Pos="-268,-180" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-68" Name="AD0" IsBus="false" Pos="-288,-164" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-69" Name="PIL1" IsBus="false" Pos="-268,-164" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-70" Name="PIL2" IsBus="false" Pos="-268,-152" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-71" Name="AD1" IsBus="false" Pos="-288,-152" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-72" Name="COIL_ADC" IsBus="false" Pos="-268,-140" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-73" Name="AD2" IsBus="false" Pos="-288,-140" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-74" Name="AD4" IsBus="false" Pos="-288,-124" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-75" Name="AD5" IsBus="false" Pos="-288,-112" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-76" Name="SCL" IsBus="false" Pos="-268,-112" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-77" Name="SDA" IsBus="false" Pos="-268,-124" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Mosfet" CircId="Mosfet-78" PChannel="false" Depletion="false" RDSon="1 Ω" Threshold="2 V" Pos="96,-184" idLabPos="18,0" valLabPos="-16,20" />
+<item itemtype="Mosfet" CircId="Mosfet-79" PChannel="false" Depletion="false" RDSon="3.5 Ω" Threshold="2 V" Pos="136,-104" idLabPos="18,0" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-80" Resistance="100 Ω" ShowBands="true" Pos="48,-184" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Resistor" CircId="Resistor-81" Resistance="10 kΩ" ShowBands="true" Pos="72,-156" rotation="90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Tunnel" CircId="Tunnel-84" Name="PWM" IsBus="false" Pos="20,-184" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-85" Resistance="1.2 Ω" ShowBands="true" Pos="128,-228" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-10.6097,-20.0531" />
+<item itemtype="Resistor" CircId="Resistor-86" Resistance="10 Ω" ShowBands="true" Pos="144,-144" rotation="90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Tunnel" CircId="Tunnel-88" Name="BAT+" IsBus="false" Pos="160,-228" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-89" Name="BAT+" IsBus="false" Pos="-48,-136" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-91" Resistance="120 Ω" ShowBands="true" Pos="92,-104" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Resistor" CircId="Resistor-92" Resistance="10 kΩ" ShowBands="true" Pos="116,-76" rotation="90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Tunnel" CircId="Tunnel-94" Name="SENSE_EN" IsBus="false" Pos="64,-104" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Ground" CircId="Ground-95" Pos="144,-20" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-97" Resistance="10 kΩ" ShowBands="true" Pos="180,-176" rotation="90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Resistor" CircId="Resistor-98" Resistance="10 kΩ" ShowBands="true" Pos="180,-120" rotation="90" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Tunnel" CircId="Tunnel-49" Name="COIL_ADC" IsBus="false" Pos="192,-148" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Push" CircId="Push-105" NormClose="false" Poles="1" Key="" ShowButton="false" Pos="-4,-328" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Push" CircId="Push-106" NormClose="false" Poles="1" Key="" ShowButton="false" Pos="-4,-288" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Ground" CircId="Ground-107" Pos="20,-248" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-109" Name="FIRE" IsBus="false" Pos="-32,-380" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-110" Name="UP" IsBus="false" Pos="-32,-328" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-111" Name="DOWN" IsBus="false" Pos="-32,-288" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Rail" CircId="Rail-113" Voltage="5 V" Pos="-140,-352" rotation="90" idLabPos="-5,-10" labelrot="-90" ShowVal="true" ShowProp="Voltage" valLabPos="-12,6" valLabRot="-90" />
+<item itemtype="Tunnel" CircId="Tunnel-126" Name="RESET" IsBus="false" Pos="-252,-384" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Push" CircId="Push-127" NormClose="false" Poles="1" Key="" ShowButton="false" Pos="-140,-212" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-128" Name="RESET" IsBus="false" Pos="-108,-212" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Resistor" CircId="Resistor-129" Resistance="10 kΩ" ShowBands="true" Pos="-100,-232" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-10.6097,-20.0531" />
+<item itemtype="Rail" CircId="Rail-131" Voltage="5 V" Pos="-76,-256" rotation="90" idLabPos="-5,-10" labelrot="-90" ShowVal="true" ShowProp="Voltage" valLabPos="-12,6" valLabRot="-90" />
+<item itemtype="Led" CircId="Led-132" Color="Purple" Grounded="false" Threshold="3.5 V" MaxCurrent="30 mA" Resistance="600 mΩ" Pos="-100,-188" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Ground" CircId="Ground-133" Pos="-168,-164" idLabPos="-16,8" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-135" Name="IO13" IsBus="false" Pos="-76,-188" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-137" Name="IO2" IsBus="false" Pos="-228,-260" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-138" Name="IO1" IsBus="false" Pos="-228,-252" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-139" Name="FIRE" IsBus="false" Pos="-208,-260" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-140" Name="UP" IsBus="false" Pos="-208,-252" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-141" Name="IO13" IsBus="false" Pos="-188,-312" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Node" CircId="Node-12" Pos="-116,-136" />
+<item itemtype="Node" CircId="Node-22" Pos="-92,-32" />
+<item itemtype="Node" CircId="Node-32" Pos="-116,-80" />
+<item itemtype="Node" CircId="Node-34" Pos="-68,-80" />
+<item itemtype="Node" CircId="Node-82" Pos="72,-184" />
+<item itemtype="Node" CircId="Node-83" Pos="88,-140" />
+<item itemtype="Node" CircId="Node-87" Pos="104,-212" />
+<item itemtype="Node" CircId="Node-90" Pos="-68,-136" />
+<item itemtype="Node" CircId="Node-93" Pos="116,-104" />
+<item itemtype="Node" CircId="Node-99" Pos="144,-212" />
+<item itemtype="Node" CircId="Node-104" Pos="180,-148" />
+<item itemtype="Node" CircId="Node-108" Pos="20,-288" />
+<item itemtype="Node" CircId="Node-125" Pos="20,-328" />
+<item itemtype="Node" CircId="Node-130" Pos="-116,-212" />
+<item itemtype="Resistor" CircId="Resistor-130" Resistance="330 Ω" ShowBands="true" Pos="-144,-188" idLabPos="-16,-24" ShowVal="true" ShowProp="Resistance" valLabPos="-16,6" />
+<item itemtype="Node" CircId="Node-137" Pos="-168,-188" />
+<item itemtype="Node" CircId="Node-143" Pos="144,-48" />
+<item itemtype="Node" CircId="Node-144" Pos="144,-48" />
+<item itemtype="Connector" CircId="Connector-18" startpinid="Resistor-4-rPin" endpinid="Node-12-1" pointList="-116,-124,-116,-136" />
+<item itemtype="Connector" CircId="Connector-19" startpinid="Battery-5-lPin" endpinid="Node-12-0" pointList="-124,-136,-116,-136" />
+<item itemtype="Connector" CircId="Connector-20" startpinid="Node-12-2" endpinid="Battery-6-rPin" pointList="-116,-136,-108,-136" />
+<item itemtype="Connector" CircId="Connector-24" startpinid="Battery-5-rPin" endpinid="Ground-16-Gnd" pointList="-156,-136,-164,-136,-164,-124" />
+<item itemtype="Connector" CircId="Connector-27" startpinid="Ground-21-Gnd" endpinid="Node-22-1" pointList="-92,-28,-92,-32" />
+<item itemtype="Connector" CircId="Connector-28" startpinid="Resistor-13-lPin" endpinid="Node-22-0" pointList="-116,-40,-116,-32,-92,-32" />
+<item itemtype="Connector" CircId="Connector-29" startpinid="Node-22-2" endpinid="Resistor-15-lPin" pointList="-92,-32,-68,-32,-68,-40" />
+<item itemtype="Connector" CircId="Connector-44" startpinid="Node-32-1" endpinid="Tunnel-28-pin" pointList="-116,-80,-104,-80" />
+<item itemtype="Connector" CircId="Connector-45" startpinid="Resistor-4-lPin" endpinid="Node-32-0" pointList="-116,-92,-116,-80" />
+<item itemtype="Connector" CircId="Connector-46" startpinid="Node-32-2" endpinid="Resistor-13-rPin" pointList="-116,-80,-116,-72" />
+<item itemtype="Connector" CircId="Connector-47" startpinid="Node-34-1" endpinid="Tunnel-33-pin" pointList="-68,-80,-60,-80" />
+<item itemtype="Connector" CircId="Connector-48" startpinid="Resistor-14-lPin" endpinid="Node-34-0" pointList="-68,-92,-68,-80" />
+<item itemtype="Connector" CircId="Connector-49" startpinid="Node-34-2" endpinid="Resistor-15-rPin" pointList="-68,-80,-68,-72" />
+<item itemtype="Connector" CircId="Connector-58" startpinid="Ssd1306-3-PinSck" endpinid="Tunnel-39-pin" pointList="164,-312,164,-300" />
+<item itemtype="Connector" CircId="Connector-59" startpinid="Ssd1306-3-PinSda" endpinid="Tunnel-30-pin" pointList="172,-312,172,-300" />
+<item itemtype="Connector" CircId="Connector-63" startpinid="Tunnel-50-pin" endpinid="mega328-48-PORTD2" pointList="-256,-360,-244,-360" />
+<item itemtype="Connector" CircId="Connector-64" startpinid="Tunnel-44-pin" endpinid="mega328-48-PORTD3" pointList="-256,-352,-244,-352" />
+<item itemtype="Connector" CircId="Connector-65" startpinid="Tunnel-45-pin" endpinid="mega328-48-PORTD4" pointList="-256,-344,-244,-344" />
+<item itemtype="Connector" CircId="Connector-67" startpinid="Tunnel-51-pin" endpinid="mega328-48-PORTB0" pointList="-256,-280,-244,-280" />
+<item itemtype="Connector" CircId="Connector-68" startpinid="mega328-48-PORTB1" endpinid="Tunnel-52-pin" pointList="-196,-280,-188,-280" />
+<item itemtype="Connector" CircId="Connector-69" startpinid="mega328-48-PORTC0" endpinid="Tunnel-53-pin" pointList="-196,-344,-188,-344" />
+<item itemtype="Connector" CircId="Connector-70" startpinid="mega328-48-PORTC1" endpinid="Tunnel-54-pin" pointList="-196,-352,-188,-352" />
+<item itemtype="Connector" CircId="Connector-71" startpinid="mega328-48-PORTC2" endpinid="Tunnel-55-pin" pointList="-196,-360,-188,-360" />
+<item itemtype="Connector" CircId="Connector-72" startpinid="mega328-48-PORTC5" endpinid="Tunnel-57-pin" pointList="-196,-384,-188,-384" />
+<item itemtype="Connector" CircId="Connector-73" startpinid="mega328-48-PORTC4" endpinid="Tunnel-56-pin" pointList="-196,-376,-188,-376" />
+<item itemtype="Connector" CircId="Connector-74" startpinid="Tunnel-59-pin" endpinid="Tunnel-58-pin" pointList="-288,-232,-268,-232" />
+<item itemtype="Connector" CircId="Connector-75" startpinid="Tunnel-61-pin" endpinid="Tunnel-60-pin" pointList="-288,-220,-268,-220" />
+<item itemtype="Connector" CircId="Connector-76" startpinid="Tunnel-63-pin" endpinid="Tunnel-62-pin" pointList="-288,-208,-268,-208" />
+<item itemtype="Connector" CircId="connector-77" startpinid="Tunnel-64-pin" endpinid="Tunnel-65-pin" pointList="-288,-192,-268,-192" />
+<item itemtype="Connector" CircId="connector-78" startpinid="Tunnel-66-pin" endpinid="Tunnel-67-pin" pointList="-288,-180,-268,-180" />
+<item itemtype="Connector" CircId="connector-79" startpinid="Tunnel-68-pin" endpinid="Tunnel-69-pin" pointList="-288,-164,-268,-164" />
+<item itemtype="Connector" CircId="connector-80" startpinid="Tunnel-71-pin" endpinid="Tunnel-70-pin" pointList="-288,-152,-268,-152" />
+<item itemtype="Connector" CircId="connector-81" startpinid="Tunnel-73-pin" endpinid="Tunnel-72-pin" pointList="-288,-140,-268,-140" />
+<item itemtype="Connector" CircId="connector-82" startpinid="Tunnel-75-pin" endpinid="Tunnel-76-pin" pointList="-288,-112,-288,-76,-268,-76,-268,-112" />
+<item itemtype="Connector" CircId="connector-83" startpinid="Tunnel-74-pin" endpinid="Tunnel-77-pin" pointList="-288,-124,-268,-124" />
+<item itemtype="Connector" CircId="Connector-85" startpinid="Resistor-81-lPin" endpinid="Node-82-1" pointList="72,-172,72,-184" />
+<item itemtype="Connector" CircId="Connector-86" startpinid="Resistor-80-rPin" endpinid="Node-82-0" pointList="64,-184,72,-184" />
+<item itemtype="Connector" CircId="Connector-87" startpinid="Node-82-2" endpinid="Mosfet-78-Gate" pointList="72,-184,80,-184" />
+<item itemtype="Connector" CircId="Connector-89" startpinid="Ground-17-Gnd" endpinid="Node-83-1" pointList="88,-132,88,-140" />
+<item itemtype="Connector" CircId="Connector-90" startpinid="Resistor-81-rPin" endpinid="Node-83-0" pointList="72,-140,88,-140" />
+<item itemtype="Connector" CircId="Connector-91" startpinid="Node-83-2" endpinid="Mosfet-78-Sour" pointList="88,-140,104,-140,104,-168" />
+<item itemtype="Connector" CircId="Connector-92" startpinid="Tunnel-84-pin" endpinid="Resistor-80-lPin" pointList="20,-184,32,-184" />
+<item itemtype="Connector" CircId="Connector-93" startpinid="Resistor-86-rPin" endpinid="Mosfet-79-Dren" pointList="144,-128,144,-120" />
+<item itemtype="Connector" CircId="Connector-96" startpinid="Mosfet-78-Dren" endpinid="Node-87-0" pointList="104,-200,104,-212" />
+<item itemtype="Connector" CircId="Connector-99" startpinid="Battery-6-lPin" endpinid="Node-90-0" pointList="-76,-136,-68,-136" />
+<item itemtype="Connector" CircId="Connector-100" startpinid="Node-90-2" endpinid="Resistor-14-rPin" pointList="-68,-136,-68,-124" />
+<item itemtype="Connector" CircId="Connector-101" startpinid="Resistor-85-rPin" endpinid="Tunnel-88-pin" pointList="144,-228,160,-228" />
+<item itemtype="Connector" CircId="Connector-103" startpinid="Resistor-92-lPin" endpinid="Node-93-1" pointList="116,-92,116,-104" />
+<item itemtype="Connector" CircId="Connector-104" startpinid="Resistor-91-rPin" endpinid="Node-93-0" pointList="108,-104,116,-104" />
+<item itemtype="Connector" CircId="Connector-105" startpinid="Node-93-2" endpinid="Mosfet-79-Gate" pointList="116,-104,120,-104" />
+<item itemtype="Connector" CircId="Connector-106" startpinid="Tunnel-94-pin" endpinid="Resistor-91-lPin" pointList="64,-104,76,-104" />
+<item itemtype="Connector" CircId="Connector-111" startpinid="Node-99-1" endpinid="Resistor-97-lPin" pointList="144,-212,180,-212,180,-192" />
+<item itemtype="Connector" CircId="Connector-112" startpinid="Node-87-2" endpinid="Node-99-0" pointList="104,-212,144,-212" />
+<item itemtype="Connector" CircId="Connector-125" startpinid="Tunnel-49-pin" endpinid="Node-104-1" pointList="192,-148,180,-148" />
+<item itemtype="Connector" CircId="Connector-126" startpinid="Resistor-97-rPin" endpinid="Node-104-0" pointList="180,-160,180,-148" />
+<item itemtype="Connector" CircId="Connector-127" startpinid="Node-104-2" endpinid="Resistor-98-lPin" pointList="180,-148,180,-136" />
+<item itemtype="Connector" CircId="Connector-130" startpinid="Node-108-1" endpinid="Ground-107-Gnd" pointList="20,-288,20,-264" />
+<item itemtype="Connector" CircId="Connector-132" startpinid="Node-108-2" endpinid="Push-106-rPin0" pointList="20,-288,12,-288" />
+<item itemtype="Connector" CircId="Connector-133" startpinid="Tunnel-109-pin" endpinid="Push-20-lPin0" pointList="-32,-380,-20,-380" />
+<item itemtype="Connector" CircId="Connector-134" startpinid="Tunnel-110-pin" endpinid="Push-105-lPin0" pointList="-32,-328,-20,-328" />
+<item itemtype="Connector" CircId="Connector-135" startpinid="Tunnel-111-pin" endpinid="Push-106-lPin0" pointList="-32,-288,-20,-288" />
+<item itemtype="Connector" CircId="Connector-137" startpinid="mega328-48-PORTV0" endpinid="Rail-113-outnod" pointList="-196,-320,-140,-320,-140,-336" />
+<item itemtype="Connector" CircId="Connector-157" startpinid="Node-90-1" endpinid="Tunnel-89-pin" pointList="-68,-136,-48,-136" />
+<item itemtype="Connector" CircId="Connector-162" startpinid="Push-105-rPin0" endpinid="Node-125-1" pointList="12,-328,20,-328" />
+<item itemtype="Connector" CircId="Connector-164" startpinid="Node-125-2" endpinid="Node-108-0" pointList="20,-328,20,-288" />
+<item itemtype="Connector" CircId="Connector-165" startpinid="Tunnel-126-pin" endpinid="mega328-48-PORTC6" pointList="-252,-384,-244,-384" />
+<item itemtype="Connector" CircId="Connector-167" startpinid="Resistor-129-lPin" endpinid="Node-130-1" pointList="-116,-232,-116,-212" />
+<item itemtype="Connector" CircId="Connector-168" startpinid="Push-127-rPin0" endpinid="Node-130-0" pointList="-124,-212,-116,-212" />
+<item itemtype="Connector" CircId="Connector-169" startpinid="Node-130-2" endpinid="Tunnel-128-pin" pointList="-116,-212,-108,-212" />
+<item itemtype="Connector" CircId="Connector-170" startpinid="Resistor-129-rPin" endpinid="Rail-131-outnod" pointList="-84,-232,-76,-232,-76,-240" />
+<item itemtype="Connector" CircId="Connector-178" startpinid="Led-132-lPin" endpinid="Tunnel-135-pin" pointList="-84,-188,-76,-188" />
+<item itemtype="Connector" CircId="connector-182" startpinid="Tunnel-138-pin" endpinid="Tunnel-140-pin" pointList="-228,-252,-208,-252" />
+<item itemtype="Connector" CircId="connector-183" startpinid="Tunnel-137-pin" endpinid="Tunnel-139-pin" pointList="-228,-260,-208,-260" />
+<item itemtype="Connector" CircId="Connector-184" startpinid="mega328-48-PORTB5" endpinid="Tunnel-141-pin" pointList="-196,-312,-188,-312" />
+<item itemtype="Connector" CircId="Connector-180" startpinid="Push-127-lPin0" endpinid="Node-137-0" pointList="-156,-212,-168,-212,-168,-188" />
+<item itemtype="Connector" CircId="Connector-185" startpinid="Resistor-130-lPin" endpinid="Node-137-1" pointList="-160,-188,-168,-188" />
+<item itemtype="Connector" CircId="Connector-186" startpinid="Node-137-2" endpinid="Ground-133-Gnd" pointList="-168,-188,-168,-180" />
+<item itemtype="Connector" CircId="Connector-187" startpinid="Resistor-130-rPin" endpinid="Led-132-rPin" pointList="-128,-188,-116,-188" />
+<item itemtype="Connector" CircId="Connector-146" startpinid="Resistor-92-rPin" endpinid="Node-144-0" pointList="116,-60,116,-48,144,-48" />
+<item itemtype="Connector" CircId="Connector-196" startpinid="Mosfet-79-Sour" endpinid="Node-143-1" pointList="144,-88,144,-48" />
+<item itemtype="Connector" CircId="Connector-197" startpinid="Node-143-2" endpinid="Resistor-98-rPin" pointList="144,-48,180,-48,180,-104" />
+<item itemtype="Connector" CircId="Connector-198" startpinid="Ground-95-Gnd" endpinid="Node-144-1" pointList="144,-36,144,-48" />
+<item itemtype="Connector" CircId="Connector-199" startpinid="Node-144-2" endpinid="Node-143-0" pointList="144,-48,144,-48" />
+<item itemtype="Connector" CircId="Connector-161" startpinid="Resistor-85-lPin" endpinid="Node-87-1" pointList="112,-228,104,-228,104,-212" />
+<item itemtype="Connector" CircId="Connector-113" startpinid="Node-99-2" endpinid="Resistor-86-lPin" pointList="144,-212,144,-160" />
+<item itemtype="Connector" CircId="Connector-205" startpinid="Node-125-0" endpinid="Push-20-rPin0" pointList="20,-328,20,-380,12,-380" />
+</circuit>

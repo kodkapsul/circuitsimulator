@@ -112,6 +112,10 @@ impl Wdt {
         self.forced_enabled || self.wde_enabled || self.wdie_enabled
     }
 
+    pub(crate) fn interrupt_index(&self) -> Option<usize> {
+        self.interrupt
+    }
+
     /// Called when the CPU executes `WDR` (AVR) or `CLRWDT` (PIC).
     pub fn kick(&mut self) {
         if self.is_active() {

@@ -727,7 +727,6 @@ impl Circuit {
         let mut updates = std::mem::take(&mut self.digital_updates_buf);
         updates.clear();
         for (i, (c, cache)) in self.components.iter_mut().zip(&self.pin_caches).enumerate() {
-            let comp_id = c.id.clone();
             let (u, pin_idx) = match &mut c.kind {
                 Kind::Gate(g) => {
                     let idx = g.output_pin_index();
@@ -1365,7 +1364,7 @@ impl Circuit {
                     continue;
                 }
                 other => {
-                    let drive = super::periph_proto::on_pins(other, &comp_id, &v_of, t);
+                    let drive = super::periph_proto::on_pins(other, &c.id, &v_of, t);
                     if drive.changed {
                         stamp_changed = true;
                     }
@@ -1474,7 +1473,11 @@ impl Circuit {
                             },
                         }
                     };
-                    let next_deadline = self.events.peek_time().unwrap_or(u64::MAX);
+                    let next_deadline = self
+                        .events
+                        .peek_time()
+                        .unwrap_or(u64::MAX)
+                        .min(self.step_horizon);
                     let max_ps = next_deadline.saturating_sub(self.circ_time);
                     if let Some(Kind::Mcu(m)) = self.components.get_mut(i).map(|c| &mut c.kind) {
                         m.drain_host_serial();
@@ -1508,7 +1511,10 @@ impl Circuit {
                             m.flush_periph_logs();
                             self.mcu_actions_buf.clear();
                             m.sync_gpio_to_pins_buf(&mut self.mcu_actions_buf);
-                            let next = if m.device.state == cs_mcu::McuState::Running {
+                            let next = if matches!(
+                                m.device.state,
+                                cs_mcu::McuState::Running | cs_mcu::McuState::Sleeping
+                            ) {
                                 Some(m.device.next_event_ps())
                             } else {
                                 None

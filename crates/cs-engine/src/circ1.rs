@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use crate::components::{Component, Part, PropError};
+use crate::components::{Component, Mcu, Part, PropError};
 use crate::elements::{Comp, Kind};
 use crate::instruments::{SCOPE_CHANNELS, SCOPE_TIME_DIV_DEFAULT, WireScope};
 use crate::mcu::{self, McuItemSpec};
@@ -1309,7 +1309,12 @@ pub fn write_component_item<T: Component>(
             continue;
         }
         let val = (def.get)(part);
-        attrs.push((def.id, def.format(&val)));
+        let name = if part.type_id() == Mcu::TYPE_ID && def.id == "Eeprom" {
+            "eeprom"
+        } else {
+            def.id
+        };
+        attrs.push((name, def.format(&val)));
     }
     let attr_refs: Vec<(&str, String)> = attrs;
     write_item_line(part.type_id(), circ_id, &attr_refs, graphic)

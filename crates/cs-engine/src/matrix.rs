@@ -9,6 +9,9 @@
 //! companion (`C/dt`) shares a group with a tiny conductance to ground, and
 //! the leftover microvolts flip a threshold device on and off forever.
 
+// Copying a column is not worthwhile for the smallest matrix groups.
+const COLUMN_CACHE_MIN_SIZE: usize = 16;
+
 #[derive(Clone, Debug)]
 struct Group {
     nodes: Vec<usize>,
@@ -24,6 +27,7 @@ pub struct CircMatrix {
     scratch_a: Vec<f64>,
     scratch_b: Vec<f64>,
     scratch_err: Vec<f64>,
+    scratch_col: Vec<f64>,
 }
 
 impl CircMatrix {
@@ -37,6 +41,7 @@ impl CircMatrix {
             scratch_a: Vec::new(),
             scratch_b: Vec::new(),
             scratch_err: Vec::new(),
+            scratch_col: Vec::new(),
         }
     }
 
@@ -165,6 +170,9 @@ impl CircMatrix {
             if self.scratch_err.len() < n {
                 self.scratch_err.resize(n, 0.0);
             }
+            if n >= COLUMN_CACHE_MIN_SIZE && self.scratch_col.len() < n {
+                self.scratch_col.resize(n, 0.0);
+            }
             if !lu_group(
                 &self.a,
                 self.n,
@@ -174,6 +182,7 @@ impl CircMatrix {
                 &mut self.scratch_a,
                 &mut self.scratch_b,
                 &mut self.scratch_err,
+                &mut self.scratch_col,
             ) {
                 ok = false;
             }
@@ -201,6 +210,7 @@ fn lu_group(
     scratch_a: &mut [f64],
     scratch_b: &mut [f64],
     scratch_err: &mut [f64],
+    scratch_col: &mut [f64],
 ) -> bool {
     let n = group.len();
     for (row, &gi) in group.iter().enumerate() {
@@ -213,19 +223,42 @@ fn lu_group(
     // stiff floating islands recognize roundoff-polluted zero pivots without
     // swallowing genuine small grounded conductances in uncoupled rows).
     for col in 0..n {
-        for row in 0..col {
-            let mut q = scratch_a[row * n + col];
-            for k in 0..row {
-                q -= scratch_a[row * n + k] * scratch_a[k * n + col];
+        if n < COLUMN_CACHE_MIN_SIZE {
+            for row in 0..col {
+                let mut q = scratch_a[row * n + col];
+                for k in 0..row {
+                    q -= scratch_a[row * n + k] * scratch_a[k * n + col];
+                }
+                scratch_a[row * n + col] = q;
             }
-            scratch_a[row * n + col] = q;
-        }
-        for row in col..n {
-            let mut q = scratch_a[row * n + col];
-            for k in 0..col {
-                q -= scratch_a[row * n + k] * scratch_a[k * n + col];
+            for row in col..n {
+                let mut q = scratch_a[row * n + col];
+                for k in 0..col {
+                    q -= scratch_a[row * n + k] * scratch_a[k * n + col];
+                }
+                scratch_a[row * n + col] = q;
             }
-            scratch_a[row * n + col] = q;
+        } else {
+            for row in 0..n {
+                scratch_col[row] = scratch_a[row * n + col];
+            }
+            for row in 0..col {
+                let row_values = &scratch_a[row * n..(row + 1) * n];
+                let mut q = scratch_col[row];
+                for k in 0..row {
+                    q -= row_values[k] * scratch_col[k];
+                }
+                scratch_col[row] = q;
+                scratch_a[row * n + col] = q;
+            }
+            for row in col..n {
+                let row_values = &scratch_a[row * n..(row + 1) * n];
+                let mut q = scratch_col[row];
+                for k in 0..col {
+                    q -= row_values[k] * scratch_col[k];
+                }
+                scratch_a[row * n + col] = q;
+            }
         }
         let mut err = f64::EPSILON * a_full[group[col] * n_full + group[col]].abs();
         for k in 0..col {
@@ -498,6 +531,53 @@ mod tests {
         approx(v[0], 2.0);
         approx(v[1], 1.0);
         approx(v[2], 0.0);
+    }
+
+    #[test]
+    fn repeated_solves_reuse_scratch_across_different_groups() {
+        let n = COLUMN_CACHE_MIN_SIZE;
+        let mut m = CircMatrix::new(n + 2);
+        let mut connections = vec![Vec::new(); n + 2];
+        for i in 0..n - 1 {
+            connections[i].push(i + 1);
+            connections[i + 1].push(i);
+            m.add_matrix(i, i, 1.0);
+            m.add_matrix(i + 1, i + 1, 1.0);
+            m.stamp_matrix(i, i + 1, -1.0);
+            m.stamp_matrix(i + 1, i, -1.0);
+        }
+        connections[n].push(n + 1);
+        connections[n + 1].push(n);
+        m.analyze(&connections);
+        m.stamp_coef(0, 1.0);
+        m.stamp_coef(n - 1, -1.0);
+        m.stamp_diagonal(n, 2.0);
+        m.stamp_matrix(n, n + 1, 1.0);
+        m.stamp_diagonal(n + 1, 2.0);
+        m.stamp_matrix(n + 1, n, 1.0);
+        m.stamp_coef(n, 3.0);
+        m.stamp_coef(n + 1, 3.0);
+
+        let mut v = vec![0.0; n + 2];
+        assert!(m.solve(&mut v));
+        for (i, &actual) in v[..n].iter().enumerate() {
+            approx(actual, (n - 1 - i) as f64);
+        }
+        approx(v[n], 1.0);
+        approx(v[n + 1], 1.0);
+
+        m.stamp_coef(0, 2.0);
+        m.stamp_coef(n - 1, -2.0);
+        m.stamp_coef(n, 6.0);
+        m.stamp_coef(n + 1, 0.0);
+        assert!(m.solve(&mut v));
+        for (i, &actual) in v[..n].iter().enumerate() {
+            approx(actual, 2.0 * (n - 1 - i) as f64);
+        }
+        approx(v[n], 4.0);
+        approx(v[n + 1], -2.0);
+        m.stamp_coef(n - 1, 0.0);
+        assert!(!m.solve(&mut v));
     }
 
     #[test]

@@ -32,9 +32,10 @@ pub struct Wire {
     /// Per-segment: a slant the user asked for (`ConnectorLine::m_freeDiag`).
     /// Routing leaves those alone. Length is `points.len() - 1`.
     free_diag: Vec<bool>,
-    /// Index of the last committed vertex while drawing (`Connector::m_actLine`).
-    /// Everything after `points[act_line]` is the active uncommitted leg.
+    /// Start of the active routing leg.
     act_line: usize,
+    /// Direction fixed by the last orthogonal click; its endpoint can still slide.
+    active_horizontal: Option<bool>,
 }
 
 impl Wire {
@@ -49,6 +50,7 @@ impl Wire {
             show_meter: false,
             free_diag: vec![false],
             act_line: 0,
+            active_horizontal: None,
         }
     }
 
@@ -73,6 +75,7 @@ impl Wire {
             show_meter: false,
             free_diag: Vec::new(),
             act_line: 0,
+            active_horizontal: None,
         };
         // The point list has no record of which slants were deliberate. Anything
         // stored slanted is taken as the user's (`ConnectorLine::markFreeDiag`).
@@ -262,8 +265,8 @@ impl Wire {
     /// Rebuild the uncommitted active leg (`points[act_line..]`) cleanly from
     /// `points[act_line]` to `target`.
     ///
-    /// - When `shift` is true: single straight segment `anchor -> target`,
-    ///   marked `free_diag` if angled.
+    /// - When `shift` is true: a straight segment to `target`, preserving any
+    ///   clicked axis before it and marked `free_diag` if angled.
     /// - When `shift` is false: strictly orthogonal (1 segment if aligned with
     ///   `anchor`, otherwise a clean 2-segment L-bend preserving the current
     ///   leg's initial H/V orientation so it never jitters or doubles back).
@@ -275,8 +278,8 @@ impl Wire {
 
         // Determine whether the active leg already had an established H or V
         // initial direction before we replace it.
-        let prev_horiz_first = if self.points.len() > self.act_line + 1 {
-            let next = self.points[self.act_line + 1];
+        let next = self.points.get(self.act_line + 1).copied();
+        let prev_horiz_first = if let Some(next) = next {
             if is_horiz(anchor, next) {
                 Some(true)
             } else if is_vert(anchor, next) {
@@ -292,6 +295,13 @@ impl Wire {
         self.free_diag.truncate(self.act_line);
 
         if shift {
+            if self.active_horizontal.is_some() {
+                if let Some(corner) = next.filter(|corner| !pts_eq(anchor, *corner)) {
+                    self.points.push(corner);
+                    self.free_diag.push(false);
+                }
+            }
+            let anchor = *self.points.last().expect("active anchor exists");
             self.points.push(target);
             self.free_diag.push(is_diag(anchor, target));
             self.sync_meta();
@@ -304,7 +314,10 @@ impl Wire {
             self.points.push(target);
             self.free_diag.push(false);
         } else {
-            let horiz_first = prev_horiz_first.unwrap_or_else(|| dx.abs() > dy.abs());
+            let horiz_first = self
+                .active_horizontal
+                .or(prev_horiz_first)
+                .unwrap_or_else(|| dx.abs() > dy.abs());
             let elbow = if horiz_first {
                 Point::new(target.x, anchor.y)
             } else {
@@ -341,9 +354,8 @@ impl Wire {
         self.rem_null_lines(true);
     }
 
-    /// Left-button release on empty canvas while drawing: freeze the current
-    /// active leg up to the cursor and begin a new active leg from there
-    /// (`Connector::incActLine`).
+    /// Fix the last segment's axis while leaving its endpoint free to slide.
+    /// Deliberate diagonals instead commit their endpoint.
     pub fn inc_act_line(&mut self) {
         let Some(&last) = self.points.last() else {
             return;
@@ -364,8 +376,22 @@ impl Wire {
         {
             self.points.pop();
         }
-        self.points.push(last);
-        self.act_line = self.points.len() - 2;
+        let segment = self.points.len() - 2;
+        let before = self.points[segment];
+        if self.segment_free(segment) && is_diag(before, last) {
+            self.points.push(last);
+            self.act_line = self.points.len() - 2;
+            self.active_horizontal = None;
+        } else {
+            self.act_line = segment;
+            self.active_horizontal = if is_horiz(before, last) {
+                Some(true)
+            } else if is_vert(before, last) {
+                Some(false)
+            } else {
+                self.active_horizontal
+            };
+        }
         self.sync_meta();
     }
 
@@ -1133,6 +1159,98 @@ fn is_collinear_diag(a: Point, b: Point, c: Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_fix_one_axis_and_allow_the_last_corner_to_slide() {
+        for vertical in [false, true] {
+            let point = |x, y| {
+                if vertical {
+                    Point::new(y, x)
+                } else {
+                    Point::new(x, y)
+                }
+            };
+            let mut wire = Wire::start("wire", "start", point(0.0, 0.0));
+            wire.route_end_exact(point(40.0, 0.0), false);
+            wire.inc_act_line();
+            wire.route_end_exact(point(60.0, 30.0), false);
+            assert_eq!(
+                wire.points,
+                vec![point(0.0, 0.0), point(60.0, 0.0), point(60.0, 30.0)]
+            );
+            wire.route_end_exact(point(20.0, 30.0), false);
+            assert_eq!(
+                wire.points,
+                vec![point(0.0, 0.0), point(20.0, 0.0), point(20.0, 30.0)]
+            );
+            wire.route_end_exact(point(60.0, 30.0), false);
+            wire.inc_act_line();
+            wire.route_end_exact(point(100.0, 70.0), false);
+            assert_eq!(
+                wire.points,
+                vec![
+                    point(0.0, 0.0),
+                    point(60.0, 0.0),
+                    point(60.0, 70.0),
+                    point(100.0, 70.0),
+                ]
+            );
+            wire.close_with_shift("end", point(120.0, 90.0), false);
+            assert_eq!(
+                wire.points,
+                vec![
+                    point(0.0, 0.0),
+                    point(60.0, 0.0),
+                    point(60.0, 90.0),
+                    point(120.0, 90.0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn clicked_axis_survives_alignment_reversal_and_repeated_clicks() {
+        let mut wire = Wire::start("wire", "start", Point::zero());
+        wire.route_end_exact(Point::new(40.0, 0.0), false);
+        wire.inc_act_line();
+        wire.inc_act_line();
+        wire.route_end_exact(Point::new(0.0, 30.0), false);
+        wire.route_end_exact(Point::new(-20.0, 30.0), false);
+        assert_eq!(
+            wire.points,
+            vec![
+                Point::zero(),
+                Point::new(-20.0, 0.0),
+                Point::new(-20.0, 30.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_extends_from_the_clicked_axis_and_keeps_committed_diagonals() {
+        let mut wire = Wire::start("wire", "start", Point::zero());
+        wire.route_end_exact(Point::new(40.0, 0.0), false);
+        wire.inc_act_line();
+        wire.route_end_exact(Point::new(60.0, 30.0), true);
+        assert_eq!(
+            wire.points,
+            vec![Point::zero(), Point::new(40.0, 0.0), Point::new(60.0, 30.0)]
+        );
+        wire.route_end_exact(Point::new(80.0, 50.0), true);
+        assert_eq!(wire.points[1], Point::new(40.0, 0.0));
+        wire.route_end_exact(Point::new(60.0, 30.0), false);
+        assert_eq!(
+            wire.points,
+            vec![Point::zero(), Point::new(60.0, 0.0), Point::new(60.0, 30.0)]
+        );
+        wire.route_end_exact(Point::new(80.0, 50.0), true);
+        wire.inc_act_line();
+        wire.route_end_exact(Point::new(120.0, 70.0), false);
+        assert_eq!(
+            &wire.points[..3],
+            &[Point::zero(), Point::new(60.0, 0.0), Point::new(80.0, 50.0)]
+        );
+    }
 
     #[test]
     fn diagonal_grows_a_corner() {

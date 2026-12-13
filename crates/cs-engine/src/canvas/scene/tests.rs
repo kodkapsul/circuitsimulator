@@ -282,6 +282,8 @@ fn start_and_cancel_wire() {
     let mut s = Scene::new();
     s.add_default_resistor(0.0, 0.0);
     s.add_default_resistor(80.0, 0.0);
+    let node = s.add_node(40.0, 40.0);
+    let original = s.to_circ1();
     let pin = s.hit_pin(Point::new(-16.0, 0.0)).unwrap();
     assert!(s.start_wire(&pin, Point::new(-16.0, 0.0)));
     assert!(s.drawing());
@@ -289,6 +291,8 @@ fn start_and_cancel_wire() {
     assert!(s.cancel_wire());
     assert!(!s.drawing());
     assert!(s.wires().is_empty());
+    assert!(s.item_by_id(&node).is_some());
+    assert_eq!(s.to_circ1(), original);
 }
 
 #[test]
