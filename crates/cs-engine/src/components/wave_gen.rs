@@ -15,6 +15,7 @@ use crate::canvas::draw::{Draw, PaintCtx};
 use crate::elements::{Kind, SOURCE_ADMIT};
 use crate::matrix::CircMatrix;
 use crate::theme::{COMPONENT_BORDER_WIDTH, COMPONENT_FILL_ALPHA};
+use crate::wav::WavData;
 
 const MIN_FREQ_HZ: f64 = 1e-3;
 const MAX_FREQ_HZ: f64 = 1e12;
@@ -180,6 +181,14 @@ impl Default for WaveGen {
 
 impl WaveGen {
     pub const TYPE_ID: &'static str = "WaveGen";
+
+    pub fn set_wav_data(&mut self, file: String, wav: WavData) {
+        self.wave_type = WaveType::Wav;
+        self.freq_hz = f64::from(wav.sample_rate);
+        self.file = file;
+        self.wav_data = Some(wav.samples);
+    }
+
     pub fn to_element_kind(&self) -> Kind {
         Kind::WaveGen {
             wave_type: self.wave_type.as_str().to_string(),

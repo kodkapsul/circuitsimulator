@@ -371,10 +371,7 @@ impl Scene {
         for it in &mut self.items {
             if it.id == item_id {
                 if let Part::WaveGen(wg) = &mut it.kind {
-                    wg.wave_type = crate::components::WaveType::Wav;
-                    wg.freq_hz = wav.sample_rate as f64;
-                    wg.file = path.to_string_lossy().into_owned();
-                    wg.wav_data = Some(wav.samples);
+                    wg.set_wav_data(path.to_string_lossy().into_owned(), wav);
                     return true;
                 }
             }

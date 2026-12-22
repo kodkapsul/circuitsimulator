@@ -48,17 +48,26 @@ pub fn edit_memory_cell(
 /// Load `.data` (comma-separated decimals), Intel HEX, or raw `.bin` into `dest`.
 /// Does not resize `dest` (C++ `resize=false`).
 pub fn load_bytes(path: &Path, dest: &mut [u8]) -> Result<(), String> {
+    load_bytes_with(path, dest, false)
+}
+
+/// Load memory data, rejecting malformed decimal values and oversized files.
+pub fn load_bytes_checked(path: &Path, dest: &mut [u8]) -> Result<(), String> {
+    load_bytes_with(path, dest, true)
+}
+
+fn load_bytes_with(path: &Path, dest: &mut [u8], checked: bool) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "data" {
-        load_dat(path, dest)
+        load_dat(path, dest, checked)
     } else if ext == "hex" || ext == "ihx" {
-        load_hex_bytes(path, dest)
+        load_hex_bytes(path, dest, checked)
     } else {
-        load_bin(path, dest)
+        load_bin(path, dest, checked)
     }
 }
 
@@ -100,11 +109,11 @@ fn save_bytes_with(path: &Path, data: &[u8], create_new: bool) -> Result<(), Str
     })
 }
 
-fn load_dat(path: &Path, dest: &mut [u8]) -> Result<(), String> {
+fn load_dat(path: &Path, dest: &mut [u8], checked: bool) -> Result<(), String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mut addr = 0usize;
-    for line in src.lines() {
+    for (line_number, line) in src.lines().enumerate() {
         let line = line.replace('\t', "").replace(' ', "");
         if line.is_empty() {
             continue;
@@ -113,10 +122,20 @@ fn load_dat(path: &Path, dest: &mut [u8]) -> Result<(), String> {
             if sdata.is_empty() {
                 continue;
             }
-            let Ok(val) = sdata.parse::<i32>() else {
-                continue;
+            let val = match sdata.parse::<i32>() {
+                Ok(val) if !checked || (0..=255).contains(&val) => val,
+                _ if checked => {
+                    return Err(format!(
+                        "Invalid byte '{sdata}' on line {}",
+                        line_number + 1
+                    ));
+                }
+                _ => continue,
             };
             if addr >= dest.len() {
+                if checked {
+                    return Err(format!("Memory data exceeds {} bytes", dest.len()));
+                }
                 crate::logging::log_sim(format!(
                     "\nMemData::loadDat: Data doesn't fit in Memory {}\n",
                     dest.len().saturating_sub(1)
@@ -130,9 +149,44 @@ fn load_dat(path: &Path, dest: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_hex_bytes(path: &Path, dest: &mut [u8]) -> Result<(), String> {
+fn load_hex_bytes(path: &Path, dest: &mut [u8], checked: bool) -> Result<(), String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if checked {
+        let mut base = 0usize;
+        for (index, line) in src.lines().enumerate() {
+            let line = line.replace(' ', "");
+            if line.is_empty() {
+                continue;
+            }
+            let invalid = || format!("Invalid Intel HEX record on line {}", index + 1);
+            if !line.is_ascii() || !line.starts_with(':') || line.len() < 11 {
+                return Err(invalid());
+            }
+            let count = usize::from_str_radix(&line[1..3], 16).map_err(|_| invalid())?;
+            if line.len() != 11 + count * 2 {
+                return Err(invalid());
+            }
+            let address = usize::from_str_radix(&line[3..7], 16).map_err(|_| invalid())?;
+            let kind = u8::from_str_radix(&line[7..9], 16).map_err(|_| invalid())?;
+            match kind {
+                0 if base.saturating_add(address).saturating_add(count) > dest.len() => {
+                    return Err(format!("Memory data exceeds {} bytes", dest.len()));
+                }
+                0 => {}
+                1 if count == 0 => break,
+                4 if count == 2 => {
+                    base = usize::from_str_radix(&line[9..13], 16).map_err(|_| invalid())? << 16;
+                }
+                _ => {
+                    return Err(format!(
+                        "Unsupported Intel HEX record on line {}",
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
     let mut words = vec![0u16; dest.len()];
     cs_mcu::load_hex(&src, &mut words, false, 8).map_err(|e| e.to_string())?;
     for (i, w) in words.iter().enumerate() {
@@ -143,8 +197,11 @@ fn load_hex_bytes(path: &Path, dest: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_bin(path: &Path, dest: &mut [u8]) -> Result<(), String> {
+fn load_bin(path: &Path, dest: &mut [u8], checked: bool) -> Result<(), String> {
     let ba = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if checked && ba.len() > dest.len() {
+        return Err(format!("Memory data exceeds {} bytes", dest.len()));
+    }
     let n = ba.len().min(dest.len());
     dest[..n].copy_from_slice(&ba[..n]);
     if ba.len() > dest.len() {

@@ -10,6 +10,7 @@ use cs_engine::canvas::events::{BUTTON_LEFT, KEY_ESCAPE, MOD_SHIFT};
 use cs_engine::canvas::scene::{HitTarget, Part};
 use cs_engine::canvas::vello_draw::{self, color_of};
 use cs_engine::canvas::{Canvas, CursorKind, Item, Palette, Point, PropRow, VelloGpu};
+use cs_engine::components::ShapeKind;
 use cs_engine::i18n;
 use cs_engine::logging::{self, LogEntry};
 use cs_engine::memdata::{self, MEMORY_ROW_BYTES};
@@ -28,6 +29,10 @@ mod ac_sweep;
 mod circuit_settings;
 mod component_library;
 mod dc_sweep;
+mod instruments;
+mod media;
+mod memory;
+mod package_pins;
 mod peripheral_monitor;
 mod simulation;
 mod simulation_info;
@@ -37,6 +42,8 @@ use ac_sweep::AcSweep;
 use circuit_settings::CircuitSettings;
 use component_library::ComponentLibrary;
 use dc_sweep::DcSweep;
+use instruments::InstrumentWindows;
+use package_pins::PinGenerator;
 use peripheral_monitor::{MonitorPort, PeripheralMonitors};
 use simulation::{
     Event as SimulationEvent, Frame as SimulationFrame, Key as SimulationKey, Pointer,
@@ -122,6 +129,26 @@ enum McuFileAction {
     ReloadFirmware,
     LoadEeprom,
     SaveEeprom,
+}
+
+#[derive(Clone, Copy)]
+enum MemoryAction {
+    Open,
+    Load,
+    Save,
+}
+
+#[derive(Clone, Copy)]
+enum SdCardAction {
+    Load,
+    Eject,
+}
+
+#[derive(Clone, Copy)]
+enum MediaAction {
+    LoadAudio,
+    LoadImage,
+    SaveImage,
 }
 
 impl McuFileAction {
@@ -288,12 +315,22 @@ fn theme_color(rgb: u32) -> egui::Color32 {
 }
 
 fn memory_grid(ui: &mut egui::Ui, data: &[u8], id: &str) {
+    memory_grid_selectable(ui, data, id, None);
+}
+
+fn memory_grid_selectable(
+    ui: &mut egui::Ui,
+    data: &[u8],
+    id: &str,
+    mut selected: Option<&mut usize>,
+) {
     if data.is_empty() {
         ui.label("Memory is not available for this device.");
         return;
     }
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
     let rows = data.len().div_ceil(MEMORY_ROW_BYTES);
+    let address_width = if selected.is_some() { 76.0 } else { 60.0 };
     egui::ScrollArea::both()
         .id_salt(id)
         .auto_shrink([false, false])
@@ -302,7 +339,7 @@ fn memory_grid(ui: &mut egui::Ui, data: &[u8], id: &str) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if row == 0 {
-                        ui.add_sized([60.0, row_height], egui::Label::new(""));
+                        ui.add_sized([address_width, row_height], egui::Label::new(""));
                         for col in 0..MEMORY_ROW_BYTES {
                             ui.add_sized(
                                 [24.0, row_height],
@@ -313,22 +350,59 @@ fn memory_grid(ui: &mut egui::Ui, data: &[u8], id: &str) {
                                 ),
                             );
                         }
+                        if selected.is_some() {
+                            ui.label("ASCII");
+                        }
                     } else {
                         let memory = memdata::memory_row(data, row - 1);
                         ui.add_sized(
-                            [60.0, row_height],
+                            [address_width, row_height],
                             egui::Label::new(
                                 egui::RichText::new(format!("0x{:04X}", memory.address))
                                     .monospace()
                                     .strong(),
                             ),
                         );
-                        for byte in memory.bytes {
+                        for (col, byte) in memory.bytes.iter().copied().enumerate() {
                             let text = byte.map(|value| format!("{value:02X}")).unwrap_or_default();
-                            ui.add_sized(
-                                [24.0, row_height],
-                                egui::Label::new(egui::RichText::new(text).monospace()),
-                            );
+                            if let Some(selected) = selected.as_deref_mut() {
+                                let address = memory.address + col;
+                                let response = ui
+                                    .add_enabled_ui(byte.is_some(), |ui| {
+                                        ui.add_sized(
+                                            [24.0, row_height],
+                                            egui::Button::new(
+                                                egui::RichText::new(text).monospace(),
+                                            )
+                                            .frame(false)
+                                            .selected(*selected == address),
+                                        )
+                                    })
+                                    .inner;
+                                if response.clicked() {
+                                    *selected = address;
+                                }
+                            } else {
+                                ui.add_sized(
+                                    [24.0, row_height],
+                                    egui::Label::new(egui::RichText::new(text).monospace()),
+                                );
+                            }
+                        }
+                        if selected.is_some() {
+                            let ascii: String = memory
+                                .bytes
+                                .iter()
+                                .flatten()
+                                .map(|byte| {
+                                    if byte.is_ascii_graphic() || *byte == b' ' {
+                                        *byte as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
+                                .collect();
+                            ui.monospace(ascii);
                         }
                     }
                 });
@@ -430,11 +504,14 @@ struct Viewer {
     circuit_settings: CircuitSettings,
     ac_sweep: AcSweep,
     dc_sweep: DcSweep,
+    instruments: InstrumentWindows,
+    memory: memory::MemoryWindow,
     status_bar: StatusBar,
     canvas_cursor: Option<Point>,
     clipboard_text: Option<String>,
     editor_error: Option<String>,
     mcu_file_dialog: Option<McuFileDialog>,
+    pin_generator: Option<PinGenerator>,
     import_dialog: Option<ImportDialog>,
     component_library: ComponentLibrary,
     peripheral_monitors: PeripheralMonitors,
@@ -519,11 +596,14 @@ impl Viewer {
             circuit_settings: CircuitSettings::default(),
             ac_sweep: AcSweep::default(),
             dc_sweep: DcSweep::default(),
+            instruments: InstrumentWindows::default(),
+            memory: memory::MemoryWindow::default(),
             status_bar: StatusBar::default(),
             canvas_cursor: None,
             clipboard_text: None,
             editor_error: None,
             mcu_file_dialog: None,
+            pin_generator: None,
             import_dialog: None,
             component_library,
             peripheral_monitors,
@@ -563,12 +643,15 @@ impl Viewer {
         self.show_circuit_settings = false;
         self.component_library.sync(&self.canvas);
         self.peripheral_monitors.close_all();
+        self.instruments.reset();
+        self.memory.reset();
         self.peripheral_monitors.prepare_run(&self.canvas);
         self.canvas.set_active_device_id(None);
         self.show_properties = false;
         self.property_editor = PropertyEditor::default();
         self.clipboard_text = None;
         self.editor_error = None;
+        self.pin_generator = None;
         self.document_modified = false;
         self.watched_registers.clear();
         self.watched_mcu_uid = None;
@@ -604,6 +687,7 @@ impl Viewer {
         self.component_library.cancel();
         self.circuit_settings.finish(&mut self.canvas);
         self.mcu_file_dialog = None;
+        self.pin_generator = None;
         self.finish_editor_pointer();
         if self.simulation.is_some() || self.canvas.is_modified() {
             self.pending_action = Some(action);
@@ -789,9 +873,11 @@ impl Viewer {
     }
 
     fn start_simulation(&mut self, ctx: &egui::Context) {
+        self.instruments.clear_capture();
         self.circuit_settings.finish(&mut self.canvas);
         self.component_library.cancel();
         self.mcu_file_dialog = None;
+        self.pin_generator = None;
         self.finish_editor_pointer();
         let Some(source) = &self.source else {
             self.simulation_error = Some("Open a circuit before starting simulation".into());
@@ -804,6 +890,7 @@ impl Viewer {
         let search = self.canvas.subc_search();
         match Worker::start_with_search(source, path.to_owned(), ctx.clone(), main_mcu, search) {
             Ok(worker) => {
+                self.memory.simulation_changed();
                 self.simulation_info.reset_gui_load();
                 self.simulation_error = worker
                     .set_current_speed(self.simulation_info.current_speed)
@@ -828,6 +915,7 @@ impl Viewer {
     }
 
     fn stop_simulation(&mut self) {
+        self.memory.simulation_changed();
         if let Some(worker) = &mut self.simulation {
             if let Err(error) = worker.stop() {
                 self.simulation_error = Some(error);
@@ -917,6 +1005,14 @@ impl Viewer {
                         self.registers_received = true;
                     }
                 }
+                SimulationEvent::Instruments(snapshot) => self.instruments.receive(snapshot),
+                SimulationEvent::Memory { uid, data } => self.memory.receive(uid, data),
+                SimulationEvent::ExportMemory(result) => {
+                    if let Err(error) = result {
+                        self.editor_error = Some(error);
+                    }
+                }
+                SimulationEvent::ExportVcd(result) => self.instruments.export_result(result),
                 SimulationEvent::Eeprom(images) => {
                     if let Err(error) = apply_eeprom_images(&mut self.canvas, &images) {
                         self.simulation_error = Some(error);
@@ -945,6 +1041,7 @@ impl Viewer {
             }
         }
         if finished {
+            self.memory.simulation_changed();
             if !self.simulation_stopped {
                 if self.simulation_error.is_none() {
                     self.simulation_error = Some("Simulation worker stopped unexpectedly".into());
@@ -1037,6 +1134,148 @@ impl Viewer {
             }
         }
         self.mcu_file_dialog = Some(dialog);
+    }
+
+    fn memory_action(&mut self, uid: String, action: MemoryAction) {
+        self.editor_error = None;
+        if matches!(action, MemoryAction::Open) {
+            self.memory.open(&self.canvas, uid);
+            return;
+        }
+        let picker = FileDialog::new().set_title(match action {
+            MemoryAction::Load => "Load memory data",
+            MemoryAction::Save => "Save memory data",
+            MemoryAction::Open => unreachable!(),
+        });
+        let selected = match action {
+            MemoryAction::Load => picker
+                .add_filter("Memory data", &["data", "hex", "ihx", "bin"])
+                .pick_file(),
+            MemoryAction::Save => picker
+                .add_filter("Memory data", &["data", "bin"])
+                .save_file(),
+            MemoryAction::Open => unreachable!(),
+        };
+        let Some(path) = selected else {
+            return;
+        };
+        let result = match action {
+            MemoryAction::Load => {
+                memory::load(&mut self.canvas, &uid, &path, self.simulation.is_some())
+            }
+            MemoryAction::Save => {
+                if let Some(worker) = &self.simulation {
+                    if self.simulation_started && !self.simulation_stopped && !worker.is_stopping()
+                    {
+                        worker.export_memory(uid, path).map(|()| false)
+                    } else {
+                        Err(
+                            "Live memory is unavailable while simulation is starting or stopping."
+                                .into(),
+                        )
+                    }
+                } else {
+                    self.canvas
+                        .memory_item_info(&uid)
+                        .ok_or_else(|| format!("Memory component '{uid}' no longer exists"))
+                        .and_then(|info| memory::save(&path, &info.data))
+                        .map(|()| false)
+                }
+            }
+            MemoryAction::Open => unreachable!(),
+        };
+        match result {
+            Ok(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+                self.memory.simulation_changed();
+            }
+            Ok(false) => {}
+            Err(error) => self.editor_error = Some(error),
+        }
+    }
+
+    fn sd_card_action(&mut self, uid: &str, action: SdCardAction) {
+        self.editor_error = None;
+        let path = match action {
+            SdCardAction::Load => {
+                let Some(path) = FileDialog::new()
+                    .set_title("Load SD card image")
+                    .add_filter("Disk image", &["img"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                Some(path)
+            }
+            SdCardAction::Eject => None,
+        };
+        match apply_sd_card_action(
+            &mut self.canvas,
+            uid,
+            path.as_deref(),
+            self.simulation.is_some(),
+        ) {
+            Ok(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Ok(false) => {}
+            Err(error) => self.editor_error = Some(error),
+        }
+    }
+
+    fn media_action(&mut self, uid: &str, action: MediaAction) {
+        self.editor_error = None;
+        let picker = FileDialog::new().set_title(match action {
+            MediaAction::LoadAudio => "Load Audio File",
+            MediaAction::LoadImage => "Load Image",
+            MediaAction::SaveImage => "Save Image",
+        });
+        let path = match action {
+            MediaAction::LoadAudio => picker.add_filter("WAV audio", &["wav"]).pick_file(),
+            MediaAction::LoadImage => picker
+                .add_filter("Image", &["png", "jpg", "jpeg", "bmp"])
+                .pick_file(),
+            MediaAction::SaveImage => picker
+                .add_filter("PNG image", &["png"])
+                .set_file_name("image.png")
+                .save_file(),
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let result = match action {
+            MediaAction::LoadAudio => {
+                media::load_audio(&mut self.canvas, uid, &path, self.simulation.is_some())
+            }
+            MediaAction::LoadImage => {
+                media::load_image(&mut self.canvas, uid, &path, self.simulation.is_some())
+            }
+            MediaAction::SaveImage => media::save_image(&self.canvas, uid, &path).map(|()| false),
+        };
+        match result {
+            Ok(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Ok(false) => {}
+            Err(error) => self.editor_error = Some(error),
+        }
+    }
+
+    fn show_pin_generator(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.pin_generator.take() else {
+            return;
+        };
+        match dialog.show(ctx, &mut self.canvas, self.simulation.is_some()) {
+            Some(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Some(false) => {}
+            None => self.pin_generator = Some(dialog),
+        }
     }
 
     fn show_import_dialog(&mut self, ctx: &egui::Context) {
@@ -1278,6 +1517,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        self.instruments.free(&self.render_state);
         if let Some(target) = self.target.take() {
             self.render_state.renderer.write().free_texture(&target.id);
         }
@@ -1408,6 +1648,54 @@ fn save_circuit_as(
     canvas.mark_saved();
     *source = updated;
     Ok(())
+}
+
+fn apply_sd_card_action(
+    canvas: &mut Canvas,
+    uid: &str,
+    image: Option<&Path>,
+    simulation_active: bool,
+) -> Result<bool, String> {
+    if simulation_active || canvas.sim_running() {
+        return Err("Stop the simulation before changing the SD card.".into());
+    }
+    let item = canvas
+        .scene()
+        .item_by_id(uid)
+        .ok_or_else(|| format!("SD card reader '{uid}' no longer exists"))?;
+    let Part::SdCard(card) = &item.kind else {
+        return Err(format!("Component '{uid}' is not an SD card reader"));
+    };
+    let current = &card.file;
+    let change = if let Some(image) = image {
+        let absolute = path::absolute(image)
+            .map_err(|error| format!("Cannot resolve SD image {}: {error}", image.display()))?;
+        let file = fs::File::open(&absolute)
+            .map_err(|error| format!("Cannot read SD image {}: {error}", absolute.display()))?;
+        if !file
+            .metadata()
+            .map_err(|error| format!("Cannot inspect SD image {}: {error}", absolute.display()))?
+            .is_file()
+        {
+            return Err(format!("SD image is not a file: {}", absolute.display()));
+        }
+        let image = absolute
+            .to_str()
+            .ok_or("SD image path is not valid Unicode")?;
+        if current == image {
+            return Ok(false);
+        }
+        canvas.load_sd_image(uid, image)
+    } else {
+        if current.is_empty() {
+            return Ok(false);
+        }
+        canvas.eject_sd_card(uid)
+    };
+    if !change.history {
+        return Err(format!("Cannot update SD card reader '{uid}'"));
+    }
+    Ok(true)
 }
 
 fn apply_mcu_file_action(
@@ -2243,6 +2531,11 @@ struct EditorCommandResult {
     main_mcu: Option<String>,
     mcu_monitor: Option<String>,
     peripheral_monitor: Option<MonitorPort>,
+    instrument: Option<String>,
+    memory: Option<(String, MemoryAction)>,
+    sd_card: Option<(String, SdCardAction)>,
+    media: Option<(String, MediaAction)>,
+    generate_pins: Option<String>,
 }
 
 fn editor_commands(
@@ -2303,11 +2596,57 @@ fn editor_commands(
             .then(|| uid.to_owned())
         })
     });
+    let instrument_uid = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas.scene().item_by_id(uid).and_then(|item| {
+            matches!(item.kind, Part::Oscope(_) | Part::LogicAnalyzer(_)).then(|| uid.to_owned())
+        })
+    });
+    let memory_uid = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas.scene().item_by_id(uid).and_then(|item| {
+            matches!(
+                item.kind,
+                Part::Memory(_) | Part::DynamicMemory(_) | Part::I2CRam(_)
+            )
+            .then(|| uid.to_owned())
+        })
+    });
+    let sd_card = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas.scene().item_by_id(uid).and_then(|item| {
+            if let Part::SdCard(card) = &item.kind {
+                Some((uid.to_owned(), !card.file.is_empty()))
+            } else {
+                None
+            }
+        })
+    });
+    let media_target = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas
+            .scene()
+            .item_by_id(uid)
+            .and_then(|item| match &item.kind {
+                Part::WaveGen(_) => Some((uid.to_owned(), false, false)),
+                Part::Shape(shape) if shape.shape_kind == ShapeKind::Image => {
+                    Some((uid.to_owned(), true, shape.image_pixmap.is_some()))
+                }
+                _ => None,
+            })
+    });
+    let package_uid = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas
+            .scene()
+            .item_by_id(uid)
+            .and_then(|item| matches!(item.kind, Part::SubPackage(_)).then(|| uid.to_owned()))
+    });
     let mut command = menu_command.filter(|_| enabled);
     let mut mcu_action = None;
     let mut main_mcu = None;
     let mut mcu_monitor = None;
     let mut peripheral_monitor = None;
+    let mut instrument = None;
+    let mut memory = None;
+    let mut sd_action = None;
+    let mut media = None;
+    let mut generate_pins = None;
     let mut paste_position =
         matches!(command, Some(EditorCommand::RequestPaste)).then(|| canvas.last_scene());
     if response.context_menu_opened() || enabled || monitoring_enabled {
@@ -2381,6 +2720,88 @@ fn editor_commands(
                     peripheral_monitor = peripheral_monitor::ports_for(canvas, uid)
                         .into_iter()
                         .next();
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            if let Some(uid) = &instrument_uid {
+                let label = match &canvas
+                    .scene()
+                    .item_by_id(uid)
+                    .expect("selected instrument")
+                    .kind
+                {
+                    Part::Oscope(_) => "Open Oscilloscope Window",
+                    _ => "Open Logic Analyzer Window",
+                };
+                if ui
+                    .add_enabled(monitoring_enabled, egui::Button::new(label))
+                    .clicked()
+                {
+                    instrument = Some(uid.clone());
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            if let Some(uid) = &memory_uid {
+                for (label, action, active) in [
+                    ("Show Memory Table", MemoryAction::Open, monitoring_enabled),
+                    ("Load data...", MemoryAction::Load, enabled),
+                    ("Save data...", MemoryAction::Save, monitoring_enabled),
+                ] {
+                    if ui.add_enabled(active, egui::Button::new(label)).clicked() {
+                        memory = Some((uid.clone(), action));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+            }
+            if let Some((uid, inserted)) = &sd_card {
+                for (label, action, active) in [
+                    ("Load .img File...", SdCardAction::Load, enabled),
+                    ("Eject SD card", SdCardAction::Eject, enabled && *inserted),
+                ] {
+                    if ui.add_enabled(active, egui::Button::new(label)).clicked() {
+                        sd_action = Some((uid.clone(), action));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+            }
+            if let Some((uid, image, available)) = &media_target {
+                if *image {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Load Image..."))
+                        .clicked()
+                    {
+                        media = Some((uid.clone(), MediaAction::LoadImage));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            monitoring_enabled && *available,
+                            egui::Button::new("Save Image..."),
+                        )
+                        .clicked()
+                    {
+                        media = Some((uid.clone(), MediaAction::SaveImage));
+                        ui.close_menu();
+                    }
+                } else if ui
+                    .add_enabled(enabled, egui::Button::new("Load Audio File..."))
+                    .clicked()
+                {
+                    media = Some((uid.clone(), MediaAction::LoadAudio));
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            if let Some(uid) = &package_uid {
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Generate Pins..."))
+                    .clicked()
+                {
+                    generate_pins = Some(uid.clone());
                     ui.close_menu();
                 }
                 ui.separator();
@@ -2463,6 +2884,10 @@ fn editor_commands(
         || main_mcu.is_some()
         || mcu_monitor.is_some()
         || peripheral_monitor.is_some()
+        || instrument.is_some()
+        || memory.is_some()
+        || sd_action.is_some()
+        || media.is_some()
     {
         response.request_focus();
     }
@@ -2526,6 +2951,11 @@ fn editor_commands(
         main_mcu,
         mcu_monitor,
         peripheral_monitor,
+        instrument,
+        memory,
+        sd_card: sd_action,
+        media,
+        generate_pins,
         ..Default::default()
     };
     match command {
@@ -3079,7 +3509,11 @@ impl eframe::App for Viewer {
         }
         let dropped_files = ctx.input(|input| input.raw.dropped_files.clone());
         match dropped_path(&dropped_files) {
-            Ok(Some(path)) if self.pending_action.is_none() && self.import_dialog.is_none() => {
+            Ok(Some(path))
+                if self.pending_action.is_none()
+                    && self.import_dialog.is_none()
+                    && self.pin_generator.is_none() =>
+            {
                 self.request_open(path.to_path_buf())
             }
             Ok(Some(_)) => {}
@@ -3088,6 +3522,7 @@ impl eframe::App for Viewer {
         }
         let blocked = self.pending_action.is_some()
             || self.mcu_file_dialog.is_some()
+            || self.pin_generator.is_some()
             || self.import_dialog.is_some()
             || self.editor_pointer.is_some()
             || self.canvas.scene().drawing();
@@ -3501,6 +3936,7 @@ impl eframe::App for Viewer {
             && self.simulation.is_none()
             && self.pending_action.is_none()
             && self.mcu_file_dialog.is_none()
+            && self.pin_generator.is_none()
             && self.import_dialog.is_none()
             && self.editor_pointer.is_none()
             && !self.canvas.scene().drawing();
@@ -3513,6 +3949,42 @@ impl eframe::App for Viewer {
             .show(ctx, &self.canvas, self.simulation.is_some());
         self.dc_sweep
             .show(ctx, &self.canvas, self.simulation.is_some());
+        self.instruments.show(
+            ctx,
+            self.simulation_started && !self.simulation_stopped,
+            &mut self.gpu,
+            &self.render_state,
+        );
+        let live_ready = self.simulation_started
+            && !self.simulation_stopped
+            && self
+                .simulation
+                .as_ref()
+                .is_some_and(|worker| !worker.is_stopping());
+        if self.memory.show(
+            ctx,
+            &mut self.canvas,
+            self.simulation.as_ref(),
+            live_ready,
+            can_edit,
+        ) {
+            self.document_modified = self.canvas.is_modified();
+            self.property_editor = PropertyEditor::default();
+        }
+        if let Some(worker) = &self.simulation {
+            if self.simulation_started && !self.simulation_stopped && !worker.is_stopping() {
+                if let Some(request) = self.instruments.request() {
+                    if let Err(error) = worker.request_instruments(request) {
+                        self.simulation_error = Some(error);
+                    }
+                    if let Some((uid, path)) = self.instruments.take_export() {
+                        if let Err(error) = worker.export_vcd(uid, path) {
+                            self.instruments.export_result(Err(error));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(worker) = &self.simulation {
             let enabled =
                 self.simulation_started && !worker.is_stopping() && !self.simulation_stopped;
@@ -3579,9 +4051,11 @@ impl eframe::App for Viewer {
             let editing_enabled = self.simulation.is_none()
                 && self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none();
+            let editing_enabled = editing_enabled && self.pin_generator.is_none();
             let editing_enabled = editing_enabled && self.import_dialog.is_none();
             let monitoring_enabled = self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none()
+                && self.pin_generator.is_none()
                 && self.import_dialog.is_none()
                 && self.editor_pointer.is_none()
                 && !self.canvas.scene().drawing();
@@ -3652,8 +4126,24 @@ impl eframe::App for Viewer {
             if let Some(port) = commands.peripheral_monitor {
                 self.peripheral_monitors.open(port);
             }
+            if let Some(uid) = commands.instrument {
+                self.instruments.open(&self.canvas, &uid);
+            }
+            if let Some((uid, action)) = commands.memory {
+                self.memory_action(uid, action);
+            }
+            if let Some((uid, action)) = commands.sd_card {
+                self.sd_card_action(&uid, action);
+            }
+            if let Some((uid, action)) = commands.media {
+                self.media_action(&uid, action);
+            }
+            if let Some(uid) = commands.generate_pins {
+                self.pin_generator = Some(PinGenerator::new(uid));
+            }
             let serial_click_enabled = self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none()
+                && self.pin_generator.is_none()
                 && self.import_dialog.is_none()
                 && self.editor_pointer.is_none()
                 && !self.canvas.scene().drawing()
@@ -3847,6 +4337,7 @@ impl eframe::App for Viewer {
         }
         self.show_save_dialogs(ctx);
         self.show_mcu_file_dialog(ctx);
+        self.show_pin_generator(ctx);
         self.show_import_dialog(ctx);
         let can_send = self.simulation_started
             && !self.simulation_paused
@@ -3906,11 +4397,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::process;
     use std::sync::Arc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use cs_engine::canvas::{read_texture, readback_stride};
+    use cs_engine::canvas::{ImageBuf, read_texture, readback_stride};
+    use cs_engine::elements::Kind;
     use eframe::egui::mutex::RwLock;
     use eframe::egui_wgpu::Renderer;
     use vello::util::RenderContext;
@@ -7416,6 +7909,522 @@ mod tests {
         let text = painted_text(&output);
         assert!(text.iter().any(|text| text == "0x00A0"), "{text:?}");
         assert!(text.iter().any(|text| text == "C0DE"), "{text:?}");
+    }
+
+    #[test]
+    fn component_memory_context_menu_allows_live_view_but_not_loading() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_memory(0.0, 0.0);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let body = canvas.scene().item_by_id(&uid).unwrap().hit_rect().center();
+        let mapped = canvas.viewport().map_from_circuit(body);
+        let pos = egui::pos2(8.0 + mapped.x as f32, 8.0 + mapped.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let load = text_position(&output, "Load data...");
+        let open = text_position(&output, "Show Memory Table");
+        text_position(&output, "Save data...");
+        frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.memory.is_none());
+        frame(
+            &mut canvas,
+            false,
+            click(open, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(open, egui::PointerButton::Primary, false),
+        );
+        assert!(matches!(action.memory, Some((target, MemoryAction::Open)) if target == uid));
+    }
+
+    #[test]
+    fn image_context_menu_allows_export_but_not_loading_during_simulation() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_shape("Image", 0.0, 0.0);
+        if let Part::Shape(shape) = &mut canvas.scene_mut().item_by_id_mut(&uid).unwrap().kind {
+            shape.image_pixmap = Some(Arc::new(ImageBuf::filled(1, 1, [1, 2, 3, 255]).unwrap()));
+        }
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            false,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, vec![]);
+        let center = canvas.scene().item_by_id(&uid).unwrap().hit_rect().center();
+        let point = canvas.viewport().map_from_circuit(center);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, vec![]);
+        let load = text_position(&output, "Load Image...");
+        let save = text_position(&output, "Save Image...");
+        frame(&mut canvas, click(load, egui::PointerButton::Primary, true));
+        let (_, action) = frame(
+            &mut canvas,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.media.is_none());
+        frame(&mut canvas, click(save, egui::PointerButton::Primary, true));
+        let (_, action) = frame(
+            &mut canvas,
+            click(save, egui::PointerButton::Primary, false),
+        );
+        assert!(matches!(action.media, Some((target, MediaAction::SaveImage)) if target == uid));
+    }
+
+    #[test]
+    fn package_pin_generation_menu_targets_package_and_is_disabled_when_running() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_subpackage(0.0, 0.0);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let center = canvas.scene().item_by_id(&uid).unwrap().hit_rect().center();
+        let point = canvas.viewport().map_from_circuit(center);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let generate = text_position(&output, "Generate Pins...");
+        frame(
+            &mut canvas,
+            false,
+            click(generate, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(generate, egui::PointerButton::Primary, false),
+        );
+        assert!(action.generate_pins.is_none());
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let generate = text_position(&output, "Generate Pins...");
+        frame(
+            &mut canvas,
+            true,
+            click(generate, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(generate, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(action.generate_pins.as_deref(), Some(uid.as_str()));
+    }
+
+    #[test]
+    fn wave_generator_context_menu_only_loads_audio_when_stopped() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_wave_gen(0.0, 0.0);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let center = canvas.scene().item_by_id(&uid).unwrap().hit_rect().center();
+        let point = canvas.viewport().map_from_circuit(center);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let load = text_position(&output, "Load Audio File...");
+        frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.media.is_none());
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let load = text_position(&output, "Load Audio File...");
+        frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(matches!(action.media, Some((target, MediaAction::LoadAudio)) if target == uid));
+    }
+
+    #[test]
+    fn sd_card_context_menu_disables_changes_during_simulation() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_sdcard(0.0, 0.0);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let center = canvas.scene().item_by_id(&uid).unwrap().hit_rect().center();
+        let point = canvas.viewport().map_from_circuit(center);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let load = text_position(&output, "Load .img File...");
+        text_position(&output, "Eject SD card");
+        frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.sd_card.is_none());
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let load = text_position(&output, "Load .img File...");
+        frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(matches!(action.sd_card, Some((target, SdCardAction::Load)) if target == uid));
+    }
+
+    #[test]
+    fn sd_card_actions_preserve_history_and_reject_invalid_or_running_edits() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!("cs-egui-sd-{}-{unique}", process::id()));
+        fs::create_dir(&directory).unwrap();
+        let image = directory.join("card.img");
+        fs::write(&image, [0xA5; 512]).unwrap();
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_sdcard(0.0, 0.0);
+        canvas.mark_saved();
+        assert!(apply_sd_card_action(&mut canvas, &uid, Some(&image), true).is_err());
+        assert!(apply_sd_card_action(&mut canvas, &uid, Some(&directory), false).is_err());
+        assert!(
+            apply_sd_card_action(
+                &mut canvas,
+                &uid,
+                Some(&directory.join("missing.img")),
+                false
+            )
+            .is_err()
+        );
+        assert!(!canvas.is_modified());
+        assert!(apply_sd_card_action(&mut canvas, &uid, Some(&image), false).unwrap());
+        assert!(canvas.is_modified());
+        assert!(!apply_sd_card_action(&mut canvas, &uid, Some(&image), false).unwrap());
+        let source = canvas.to_circ1();
+        let mut reloaded = Canvas::empty();
+        reloaded.load_circ1(&source, None).unwrap();
+        let circuit = reloaded.scene().to_circuit();
+        let Kind::SdCard { spi, .. } = &circuit.comp(&uid).unwrap().kind else {
+            panic!("expected SD card");
+        };
+        assert!(spi.card_inserted);
+        assert_eq!(spi.memory[0], 0xA5);
+        assert!(apply_sd_card_action(&mut canvas, &uid, None, false).unwrap());
+        let circuit = canvas.scene().to_circuit();
+        let Kind::SdCard { spi, .. } = &circuit.comp(&uid).unwrap().kind else {
+            panic!("expected SD card");
+        };
+        assert!(!spi.card_inserted);
+        canvas.undo();
+        assert_eq!(canvas.to_circ1(), source);
+        canvas.redo();
+        assert!(!apply_sd_card_action(&mut canvas, &uid, None, false).unwrap());
+        assert!(apply_sd_card_action(&mut canvas, "missing", None, false).is_err());
+        fs::remove_file(image).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn component_memory_grid_virtualizes_large_images() {
+        let ctx = egui::Context::default();
+        let data = vec![0u8; 1 << 24];
+        let mut selected = 0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 180.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    memory_grid_selectable(ui, &data, "large_memory", Some(&mut selected));
+                });
+            },
+        );
+        assert!(output.shapes.len() < 5_000);
+        assert!(painted_text(&output).iter().any(|text| text == "ASCII"));
     }
 
     #[test]

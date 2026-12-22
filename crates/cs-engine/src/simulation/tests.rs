@@ -4167,7 +4167,7 @@ fn phase2_sd_ds18b20_tft_live_adopt_runtime() {
 
     let mut prev_spi = crate::digital::SdCardSpi::new(img_a.to_string_lossy());
     prev_spi.spi_mode = true;
-    prev_spi.write_sector(0, &[0xCCu8; 512]);
+    prev_spi.try_write_sector(0, &[0xCCu8; 512]).unwrap();
     let prev_sd = Kind::SdCard {
         file: img_a.to_string_lossy().into_owned(),
         card_inserted: true,

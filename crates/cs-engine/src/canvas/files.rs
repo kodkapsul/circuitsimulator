@@ -1031,26 +1031,39 @@ impl Canvas {
     }
 
     pub fn load_image_file(&mut self, uid: &str, path: &str) -> Change {
-        let uid = self.resolve_item_uid(uid);
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return Change::default(),
-        };
-        let pixmap = match shape::decode_image_bytes(&bytes) {
-            Some(pm) => pm,
-            None => return Change::default(),
-        };
+        match self.try_load_image_file(uid, Path::new(path)) {
+            Ok(change) => change,
+            Err(error) => {
+                crate::logging::log_sim(error);
+                Change::default()
+            }
+        }
+    }
 
+    pub fn try_load_image_file(&mut self, uid: &str, path: &Path) -> Result<Change, String> {
+        let uid = self.resolve_item_uid(uid);
+        let item = self
+            .scene
+            .item_by_id(&uid)
+            .ok_or_else(|| format!("Image component '{uid}' no longer exists"))?;
+        if !matches!(&item.kind, Part::Shape(sh) if sh.shape_kind == ShapeKind::Image) {
+            return Err(format!("Component '{uid}' is not an image"));
+        }
+        let path_text = path.to_str().ok_or("Image path is not valid Unicode")?;
+        let bytes = fs::read(path)
+            .map_err(|error| format!("Cannot read image {}: {error}", path.display()))?;
+        let pixmap = shape::decode_image_bytes(&bytes)
+            .ok_or_else(|| format!("Unsupported or invalid image: {}", path.display()))?;
         self.push_undo();
         let Some(it) = self.scene.item_by_id_mut(&uid) else {
             self.history.undo.pop();
-            return Change::default();
+            return Err(format!("Image component '{uid}' no longer exists"));
         };
         if let Part::Shape(sh) = &mut it.kind {
             if sh.shape_kind == ShapeKind::Image {
                 sh.width = pixmap.width() as f64;
                 sh.height = pixmap.height() as f64;
-                sh.image_file = path.to_string();
+                sh.image_file = path_text.to_string();
                 if sh.embed_bck {
                     sh.bck_data = shape::bytes_to_hex(&bytes);
                 } else {
@@ -1058,11 +1071,11 @@ impl Canvas {
                 }
                 sh.image_pixmap = Some(Arc::new(pixmap));
                 self.dirty.mark_full();
-                return Change::edit();
+                return Ok(Change::edit());
             }
         }
         self.history.undo.pop();
-        Change::default()
+        Err(format!("Component '{uid}' is not an image"))
     }
 
     pub fn save_image_item(&self, uid: &str, path: &str) -> bool {

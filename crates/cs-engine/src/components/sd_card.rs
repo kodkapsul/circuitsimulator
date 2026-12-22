@@ -33,10 +33,14 @@ impl Default for SdCard {
 impl SdCard {
     pub const TYPE_ID: &'static str = "SdCard";
     pub fn to_element_kind(&self) -> Kind {
+        let mut spi = SdCardSpi::new(&self.file);
+        if self.file.is_empty() {
+            spi.card_inserted = false;
+        }
         Kind::SdCard {
             file: self.file.clone(),
-            card_inserted: true,
-            spi: SdCardSpi::new(&self.file),
+            card_inserted: spi.card_inserted,
+            spi,
         }
     }
 

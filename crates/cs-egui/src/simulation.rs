@@ -1,5 +1,7 @@
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +17,7 @@ use cs_engine::subcircuit::SubcSearch;
 use eframe::egui;
 use vello::Scene;
 
+use crate::instruments::{self, Request as InstrumentRequest, Snapshot as InstrumentSnapshot};
 use crate::peripheral_monitor::SerialOperation;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +151,16 @@ enum Command {
         current: bool,
     },
     Registers(Option<String>),
+    Memory(String),
+    ExportMemory {
+        uid: String,
+        path: PathBuf,
+    },
+    Instruments(InstrumentRequest),
+    ExportVcd {
+        uid: String,
+        path: PathBuf,
+    },
     SerialPort {
         uid: String,
         operation: SerialOperation,
@@ -180,6 +193,13 @@ pub enum Event {
         uid: Option<String>,
         snapshot: Option<RegisterSnapshot>,
     },
+    Memory {
+        uid: String,
+        data: Option<Vec<u8>>,
+    },
+    ExportMemory(Result<PathBuf, String>),
+    Instruments(InstrumentSnapshot),
+    ExportVcd(Result<PathBuf, String>),
     SerialPort {
         uid: String,
         open: bool,
@@ -363,6 +383,30 @@ impl Worker {
             .map_err(|error| format!("Simulation worker disconnected: {error}"))
     }
 
+    pub fn request_memory(&self, uid: &str) -> Result<(), String> {
+        self.commands
+            .send(Command::Memory(uid.to_owned()))
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn export_memory(&self, uid: String, path: PathBuf) -> Result<(), String> {
+        self.commands
+            .send(Command::ExportMemory { uid, path })
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn request_instruments(&self, request: InstrumentRequest) -> Result<(), String> {
+        self.commands
+            .send(Command::Instruments(request))
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn export_vcd(&self, uid: String, path: PathBuf) -> Result<(), String> {
+        self.commands
+            .send(Command::ExportVcd { uid, path })
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
     pub fn is_stopping(&self) -> bool {
         self.stopping
     }
@@ -515,6 +559,7 @@ fn run(
     let mut interacting = false;
     let mut needs_tick = false;
     let mut pending_release = None;
+    let mut instrument_request = InstrumentRequest::default();
     'worker: loop {
         while let Some(key) = key_queue.front().copied() {
             if let Key::Release { code } = key {
@@ -714,6 +759,42 @@ fn run(
                 .and_then(RegisterSnapshot::from_mcu);
                 notify(events, ctx, Event::Registers { uid, snapshot });
             }
+            Ok(Command::Memory(uid)) => {
+                let data = canvas
+                    .running_circuit()
+                    .and_then(|c| c.component_memory_bytes(&uid));
+                notify(events, ctx, Event::Memory { uid, data });
+            }
+            Ok(Command::ExportMemory { uid, path }) => {
+                let result = canvas
+                    .running_circuit()
+                    .and_then(|c| c.component_memory_bytes(&uid))
+                    .ok_or_else(|| format!("Live memory for '{uid}' is unavailable."))
+                    .and_then(|data| crate::memory::save(&path, &data).map(|()| path));
+                notify(events, ctx, Event::ExportMemory(result));
+            }
+            Ok(Command::Instruments(request)) => {
+                let changed = instrument_request != request;
+                let snapshot =
+                    instruments::snapshot(&mut canvas, &request, &mut instrument_request);
+                notify(events, ctx, Event::Instruments(snapshot));
+                if changed {
+                    if let Some(view) = view {
+                        if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
+                            notify(events, ctx, Event::Failed(error));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Command::ExportVcd { uid, path }) => {
+                let result = canvas.export_la_vcd_for(&uid).and_then(|vcd| {
+                    fs::write(&path, vcd)
+                        .map(|()| path.clone())
+                        .map_err(|error| format!("{}: {error}", path.display()))
+                });
+                notify(events, ctx, Event::ExportVcd(result));
+            }
             Ok(Command::SerialPort { uid, operation }) => {
                 let (open, error) = if let Some(circuit) = canvas.running_circuit_mut() {
                     let result = match operation {
@@ -871,8 +952,11 @@ fn run(
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::process;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use cs_engine::canvas;
+    use cs_engine::elements::Kind;
 
     use super::*;
 
@@ -1195,6 +1279,135 @@ mod tests {
         worker.stop().unwrap();
         wait_event(&worker, |event| matches!(event, Event::Stopped));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn worker_reads_and_exports_live_memory_while_running_and_paused() {
+        let source = r#"<circuit version="1.0.0">
+<item itemtype="Memory" CircId="Memory-1" AddrBits="4" DataBits="8" Mem="11" />
+</circuit>"#;
+        let mut worker =
+            Worker::start(source.into(), String::new(), egui::Context::default(), None).unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                let changed = canvas
+                    .running_circuit_mut()
+                    .unwrap()
+                    .set_component_memory_byte("Memory-1", 0, 0xA5);
+                sender.send(changed).unwrap();
+            })
+            .unwrap();
+        assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+        for paused in [false, true] {
+            if paused {
+                worker.pause().unwrap();
+                wait_event(&worker, |event| matches!(event, Event::Paused));
+            }
+            worker.request_memory("Memory-1").unwrap();
+            let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            let Event::Memory {
+                uid,
+                data: Some(data),
+            } = event
+            else {
+                panic!("expected live memory");
+            };
+            assert_eq!(uid, "Memory-1");
+            assert_eq!(data[0], 0xA5);
+        }
+        worker.request_memory("missing").unwrap();
+        assert!(matches!(
+            worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Event::Memory { data: None, .. }
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "cs-egui-live-memory-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        worker
+            .export_memory("Memory-1".into(), path.clone())
+            .unwrap();
+        let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, Event::ExportMemory(Ok(_))));
+        assert_eq!(fs::read(&path).unwrap()[0], 0xA5);
+        fs::remove_file(path).unwrap();
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn worker_uses_the_selected_sd_image_and_ejects_it() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("cs-egui-sd-worker-{}-{unique}.img", process::id()));
+        fs::write(&path, [0x12; 512]).unwrap();
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_sdcard(0.0, 0.0);
+        crate::apply_sd_card_action(&mut canvas, &uid, Some(&path), false).unwrap();
+        let source = canvas.to_circ1();
+        let mut worker =
+            Worker::start(source, String::new(), egui::Context::default(), None).unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        let (sender, receiver) = mpsc::channel();
+        let target = uid.clone();
+        worker
+            .inspect(move |canvas| {
+                let component = canvas
+                    .running_circuit_mut()
+                    .unwrap()
+                    .comp_mut(&target)
+                    .unwrap();
+                let Kind::SdCard { spi, .. } = &mut component.kind else {
+                    panic!("expected SD card");
+                };
+                let previous = spi.memory[0];
+                spi.try_write_sector(0, &[0xA5; 512]).unwrap();
+                sender.send((spi.card_inserted, previous)).unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (true, 0x12)
+        );
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap()[0], 0xA5);
+
+        crate::apply_sd_card_action(&mut canvas, &uid, None, false).unwrap();
+        let mut worker = Worker::start(
+            canvas.to_circ1(),
+            String::new(),
+            egui::Context::default(),
+            None,
+        )
+        .unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                let component = canvas.running_circuit().unwrap().comp(&uid).unwrap();
+                let Kind::SdCard { spi, .. } = &component.kind else {
+                    panic!("expected SD card");
+                };
+                sender.send(spi.card_inserted).unwrap();
+            })
+            .unwrap();
+        assert!(!receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

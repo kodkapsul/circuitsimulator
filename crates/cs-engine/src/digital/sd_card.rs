@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::mem;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -63,14 +63,20 @@ impl Default for SdCardSpi {
 impl SdCardSpi {
     pub fn new(file: impl Into<String>) -> Self {
         let file = file.into();
-        let memory = if !file.is_empty() {
-            fs::read(&file).unwrap_or_else(|_| vec![0u8; 1024 * 1024])
+        let (memory, card_inserted) = if !file.is_empty() {
+            match fs::read(&file) {
+                Ok(memory) => (memory, true),
+                Err(error) => {
+                    crate::logging::log_sim(format!("Cannot read SD card image '{file}': {error}"));
+                    (Vec::new(), false)
+                }
+            }
         } else {
-            vec![0u8; 1024 * 1024]
+            (vec![0u8; 1024 * 1024], true)
         };
         Self {
             file,
-            card_inserted: true,
+            card_inserted,
             memory,
             dirty: false,
             cs_high: true,
@@ -134,20 +140,53 @@ impl SdCardSpi {
 
     /// Write a logical block to the backing storage.
     pub fn write_sector(&mut self, lba: u64, data: &[u8]) {
-        let offset = (lba as usize) * 512;
-        let end = offset + data.len();
+        if let Err(error) = self.try_write_sector(lba, data) {
+            crate::logging::log_sim(format!("SD card write failed: {error}"));
+        }
+    }
+
+    /// Write a logical block, reporting I/O and capacity errors to the caller.
+    pub fn try_write_sector(&mut self, lba: u64, data: &[u8]) -> io::Result<()> {
+        if !self.card_inserted {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "No SD card inserted",
+            ));
+        }
+        let offset = usize::try_from(lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(512))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SD sector is too large"))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SD sector is too large"))?;
         if end > self.memory.len() {
-            self.memory.resize(end, 0);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SD write exceeds image capacity",
+            ));
+        }
+        if !self.file.is_empty() {
+            let result = OpenOptions::new()
+                .write(true)
+                .open(&self.file)
+                .and_then(|mut file| {
+                    file.seek(SeekFrom::Start(offset as u64))?;
+                    file.write_all(data)
+                });
+            result.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "SD image '{}' write failed (may be incomplete): {error}",
+                        self.file
+                    ),
+                )
+            })?;
         }
         self.memory[offset..end].copy_from_slice(data);
         self.dirty = true;
-        if !self.file.is_empty() {
-            if let Ok(mut f) = OpenOptions::new().create(true).write(true).open(&self.file) {
-                if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
-                    let _ = f.write_all(data);
-                }
-            }
-        }
+        Ok(())
     }
 
     /// Process pin updates on CS, SCK, and MOSI.
@@ -157,7 +196,7 @@ impl SdCardSpi {
         let old_do_high = self.do_high;
         let old_do_driven = self.do_driven;
 
-        if cs_high {
+        if cs_high || !self.card_inserted {
             if self.do_driven {
                 self.do_driven = false;
             }
@@ -247,9 +286,14 @@ impl SdCardSpi {
                     self.write_state = SdWriteState::ReceivingCrc(1);
                 } else {
                     let buf = mem::take(&mut self.write_buf);
-                    self.write_sector(self.write_lba, &buf);
-                    // Data response token: 0x05 (Data accepted)
-                    self.queue_response(&[0x05, 0xFF]);
+                    let response = match self.try_write_sector(self.write_lba, &buf) {
+                        Ok(()) => 0x05,
+                        Err(error) => {
+                            crate::logging::log_sim(format!("SD card write failed: {error}"));
+                            0x0D
+                        }
+                    };
+                    self.queue_response(&[response, 0xFF]);
                     self.write_state = SdWriteState::Idle;
                 }
                 return;
@@ -417,6 +461,11 @@ impl SdCardSpi {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::components::SdCard;
+    use crate::elements::Kind;
+
     use super::*;
 
     fn send_byte(spi: &mut SdCardSpi, b: u8) -> u8 {
@@ -443,6 +492,68 @@ mod tests {
         send_byte(spi, arg_bytes[2]);
         send_byte(spi, arg_bytes[3]);
         send_byte(spi, crc);
+    }
+
+    #[test]
+    fn ejected_and_unreadable_cards_do_not_answer_spi_commands() {
+        let Kind::SdCard {
+            mut spi,
+            card_inserted,
+            ..
+        } = SdCard::default().to_element_kind()
+        else {
+            panic!("expected SD card");
+        };
+        assert!(!card_inserted);
+        send_cmd(&mut spi, 0, 0, 0x95);
+        assert!(!spi.spi_mode);
+        assert!(!spi.do_driven);
+        assert!(spi.try_write_sector(0, &[1]).is_err());
+
+        let path = std::env::temp_dir().join(format!(
+            "cs-missing-sd-{}-{}.img",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut missing = SdCardSpi::new(path.to_string_lossy());
+        assert!(!missing.card_inserted);
+        assert!(missing.memory.is_empty());
+        send_cmd(&mut missing, 0, 0, 0x95);
+        assert!(!missing.do_driven);
+    }
+
+    #[test]
+    fn failed_image_writes_are_rejected_without_recreating_file() {
+        let path = std::env::temp_dir().join(format!(
+            "cs-sd-write-{}-{}.img",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, [0x11; 512]).unwrap();
+        let mut spi = SdCardSpi::new(path.to_string_lossy());
+        assert!(spi.try_write_sector(1, &[0xAA; 512]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), vec![0x11; 512]);
+        fs::remove_file(&path).unwrap();
+        spi.spi_mode = true;
+        spi.step(false, false, true);
+        send_cmd(&mut spi, 24, 0, 0);
+        assert_eq!(send_byte(&mut spi, 0xFF), 0xFF);
+        assert_eq!(send_byte(&mut spi, 0xFF), 0x00);
+        send_byte(&mut spi, 0xFE);
+        for _ in 0..512 {
+            send_byte(&mut spi, 0xAA);
+        }
+        send_byte(&mut spi, 0xFF);
+        send_byte(&mut spi, 0xFF);
+        assert_eq!(send_byte(&mut spi, 0xFF), 0x0D);
+        assert_eq!(spi.memory, vec![0x11; 512]);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -262,6 +262,36 @@ wires. Right-clicking a selected group preserves its selection.
 Right-click a component for copy, cut, remove, properties, rotation and mirror
 commands. Ctrl+C/X copies or cuts the selection to the system clipboard, and
 Ctrl+V pastes it at the canvas pointer, including between application instances.
+For RAM, ROM, dynamic RAM and I2C memory components, the context menu also
+provides a memory table and data import/export. Select a byte in the table and
+apply a hexadecimal value while stopped; edits and imports are undoable and
+saved with the circuit. Import accepts decimal `.data`, Intel HEX (`.hex` or
+`.ihx`; data, EOF and extended linear address records) and binary files;
+export writes `.data` or `.bin` to a new file without overwriting an existing
+one. The table displays live memory while running or
+paused, but editing and import are disabled. Export during simulation reads
+the current live memory. Runtime memory changes are discarded on stop unless
+exported separately.
+Right-click an SD Card Reader to select an existing disk image or eject it.
+These actions are undoable and available only while simulation is stopped.
+The image is loaded entirely into memory, and simulated writes modify the
+image file directly and cannot be undone. Writes beyond its capacity are
+rejected. Unreadable images and failed writes are reported in the simulation
+console; keep a backup before using an image.
+Right-click a Wave Generator to load a WAV audio file. The file remains an
+external reference, so keep it at the same path when reopening the circuit.
+Right-click an Image component to load a PNG, JPEG or BMP image, or save the
+displayed image as PNG. Enable the image's Embed background property to store
+its data in the circuit; otherwise the original image remains an external
+reference. Loading audio or images is undoable and requires the simulation to
+be stopped. Saving an image is also available while running or paused and
+creates a new file without overwriting an existing one.
+Right-click a SubPackage and choose Generate Pins to add or replace pins on
+each side. Generation is available only while simulation is stopped and can be
+undone, including wires removed when their pins no longer exist. When appending,
+choose a prefix, start index and sides that do not duplicate existing pin IDs or
+positions. Appending cannot resize the package if that would detach existing
+pins from its boundary.
 Copied components retain their original resource directory as an absolute path.
 Right-click empty canvas space for Paste, Undo (Ctrl+Z), Redo (Ctrl+Y), and
 Import Circuit. Import overlays a `.circ1`, `.sim1`, or `.sim2` file at its
@@ -401,6 +431,20 @@ the circuit; Save or Save As writes it to the file. Opening another circuit
 or closing the window stops simulation first and prompts for unsaved changes.
 Other runtime state is discarded. Running a circuit may still change external
 files or use external devices; use copies when needed.
+
+Right-click an oscilloscope or logic analyzer and choose its window to view live
+captures while the simulation is running or paused. The oscilloscope displays
+four channels with time and voltage scaling, trigger, filtering, auto scale and
+a spectrum peak; the logic analyzer displays eight channels with time,
+threshold and trigger controls and can export VCD while the simulation is active.
+Hover a trace to inspect its value. The last capture remains visible after
+stopping; a new run clears it. These expanded views currently require exactly
+one instrument of each type in the running circuit, including subcircuits; if
+there are multiple, the view reports the limitation instead of displaying another
+device's data. Their window settings are session controls, not saved circuit
+properties. Protocol decoding and the Qt scope's second cursor are not yet
+available in these windows.
+
 This prototype does not replace the Qt app and has not been benchmarked against it.
 
 For MCU sleep/wake diagnostics, set `CS_TRACE_MCU_SLEEP=1` before launching.

@@ -657,12 +657,13 @@ impl Comp {
 
     pub fn sdcard(id: impl Into<String>, file: impl Into<String>) -> Self {
         let file_str = file.into();
+        let spi = SdCardSpi::new(&file_str);
         Self {
             id: id.into(),
             kind: Kind::SdCard {
-                spi: SdCardSpi::new(&file_str),
+                card_inserted: spi.card_inserted,
+                spi,
                 file: file_str,
-                card_inserted: true,
             },
         }
     }
