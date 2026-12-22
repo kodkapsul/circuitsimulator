@@ -55,6 +55,8 @@ pub struct Spi {
     spsr_read_with_spif: bool,
     sck_last: bool,
     pins_claimed: bool,
+    pub tx_log: Vec<u8>,
+    pub rx_log: Vec<u8>,
 }
 
 impl Spi {
@@ -145,6 +147,8 @@ impl Spi {
             spsr_read_with_spif: false,
             sck_last: false,
             pins_claimed: false,
+            tx_log: Vec::new(),
+            rx_log: Vec::new(),
         }
     }
 
@@ -165,6 +169,8 @@ impl Spi {
         self.phase_second_half = false;
         self.spsr_read_with_spif = false;
         self.sck_last = false;
+        self.tx_log.clear();
+        self.rx_log.clear();
     }
 
     pub fn update_timing(&mut self, ps_inst: u64) {
@@ -397,6 +403,8 @@ impl Spi {
         self.active = false;
         self.remain_ps = None;
         self.rx_buf = self.rx_shift;
+        self.tx_log.push(self.tx_byte);
+        self.rx_log.push(self.rx_buf);
         if let Some(addr) = self.spdr_addr {
             data.set(addr, self.rx_buf);
         }
@@ -553,6 +561,7 @@ mod tests {
             dev.poke_reg(0x004C, 0x50 | cpol | cpha);
             // Send 0xA5 with MOSI looped back to MISO on each step
             dev.poke_reg(0x004E, 0xA5);
+            assert!(!dev.has_periph_logs());
 
             for _ in 0..200 {
                 // Loop MOSI (PORTB3) -> MISO (PORTB4)
@@ -576,6 +585,10 @@ mod tests {
             let _ = dev.cpu_read_reg(0x004D);
             let rx = dev.cpu_read_reg(0x004E);
             assert_eq!(rx, 0xA5, "loopback byte mismatch in mode {mode}");
+            assert!(dev.has_periph_logs());
+            assert_eq!(dev.take_spi_tx_bytes(0), [0xA5]);
+            assert_eq!(dev.take_spi_rx_bytes(0), [0xA5]);
+            assert!(!dev.has_periph_logs());
             assert_eq!(
                 dev.ram(0x004D) & 0x80,
                 0,
@@ -621,5 +634,37 @@ mod tests {
             vec![false, false, true, false, true, true, false, true]
         );
         assert_eq!(dev.cpu_read_reg(0x004E), 0xB4);
+        assert_eq!(dev.take_spi_tx_bytes(0), [0xB4]);
+        assert_eq!(dev.take_spi_rx_bytes(0), [0xB4]);
+    }
+
+    #[test]
+    fn spi_slave_logs_only_completed_bytes_and_reset_discards_logs() {
+        let mut dev = Device::from_xml("m", AVR_SPI_XML).unwrap();
+        dev.start();
+        dev.poke_reg(0x004C, 0x40);
+        dev.poke_reg(0x004E, 0x96);
+        for bit in (4..8).rev() {
+            dev.set_pin_input("m-PORTB3", (0xA5 & (1 << bit)) != 0);
+            dev.set_pin_input("m-PORTB5", true);
+            dev.set_pin_input("m-PORTB5", false);
+        }
+        assert!(!dev.has_periph_logs());
+        dev.set_pin_input("m-PORTB2", true);
+        dev.set_pin_input("m-PORTB2", false);
+        for bit in (0..8).rev() {
+            dev.set_pin_input("m-PORTB3", (0x3C & (1 << bit)) != 0);
+            dev.set_pin_input("m-PORTB5", true);
+            dev.set_pin_input("m-PORTB5", false);
+        }
+        assert_eq!(dev.take_spi_tx_bytes(0), [0x96]);
+        assert_eq!(dev.take_spi_rx_bytes(0), [0x3C]);
+        for _ in 0..8 {
+            dev.set_pin_input("m-PORTB5", true);
+            dev.set_pin_input("m-PORTB5", false);
+        }
+        assert!(dev.has_periph_logs());
+        dev.reset();
+        assert!(!dev.has_periph_logs());
     }
 }

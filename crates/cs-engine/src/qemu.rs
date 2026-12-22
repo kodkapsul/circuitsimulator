@@ -2246,7 +2246,9 @@ impl QemuComp {
                     crate::serial::publish_in(&port_id, b);
                 }
                 if let Some(st) = tick.state {
-                    self.twis[i].on_state(st, due, &mut self.pins);
+                    if let Some((irq, level)) = self.twis[i].on_state(st, due, &mut self.pins) {
+                        self.set_interrupt(irq, level);
+                    }
                 }
                 if self.twis[i].module.due.is_some_and(|next| next <= due) {
                     break;
@@ -3593,6 +3595,81 @@ mod tests {
         q.post(SimAction::Read, ESP32_I2C0_START + 0x08, 0, 1);
         q.process_pending();
         assert_ne!(q.arena.reg_data & (1 << 4), 0); // BUS_BUSY
+    }
+
+    #[test]
+    fn esp32_twi_transaction_completion_raises_and_clears_interrupt() {
+        let mut q = QemuComp::esp32("Esp32-1");
+        q.stamp_init(0);
+        let base = ESP32_I2C0_START;
+        for (offset, value) in [(0x28, 1 << 7), (0x58, 0), (0x5c, 3 << 11)] {
+            q.post(SimAction::Write, base + offset, value, 1);
+            q.process_pending();
+        }
+        q.post(SimAction::Write, base + 0x04, (1 << 4) | (1 << 5), 1);
+        q.process_pending();
+        for _ in 0..32 {
+            let Some(due) = q.twis[0].module.due else {
+                break;
+            };
+            q.advance_twis(due);
+        }
+        assert!(!q.twis[0].busy);
+        assert_eq!((q.arena.irq_number, q.arena.irq_level), (49, 1));
+        q.post(SimAction::Write, base + 0x24, 1 << 7, 1);
+        q.process_pending();
+        assert_eq!((q.arena.irq_number, q.arena.irq_level), (49, 0));
+    }
+
+    #[test]
+    fn esp32_twi_write_without_start_keeps_running_after_control_write() {
+        let mut q = QemuComp::esp32("Esp32-1");
+        q.stamp_init(0);
+        let base = ESP32_I2C0_START;
+        for (offset, value) in [(0x1c, 0x40), (0x58, (1 << 11) | 1)] {
+            q.post(SimAction::Write, base + offset, value, 1);
+            q.process_pending();
+        }
+        q.post(SimAction::Write, base + 0x04, (1 << 4) | (1 << 5), 1);
+        q.process_pending();
+        let due = q.twis[0].module.due.expect("write must schedule an edge");
+        q.post(SimAction::Write, base + 0x04, 1 << 4, 1);
+        q.process_pending();
+        assert_eq!(q.twis[0].module.due, Some(due));
+    }
+
+    #[test]
+    fn esp32_twi_end_holds_bus_until_subsequent_stop() {
+        let mut q = QemuComp::esp32("Esp32-1");
+        q.stamp_init(0);
+        let base = ESP32_I2C0_START;
+        for (offset, value) in [(0x28, 1 << 3), (0x58, 0), (0x5c, 4 << 11)] {
+            q.post(SimAction::Write, base + offset, value, 1);
+            q.process_pending();
+        }
+        q.post(SimAction::Write, base + 0x04, (1 << 4) | (1 << 5), 1);
+        q.process_pending();
+        for _ in 0..32 {
+            let Some(due) = q.twis[0].module.due else {
+                break;
+            };
+            q.advance_twis(due);
+        }
+        assert!(q.twis[0].busy);
+        assert_eq!(q.twis[0].int_raw & (1 << 7), 0);
+        assert_eq!((q.arena.irq_number, q.arena.irq_level), (49, 1));
+        assert!(q.twis[0].module.due.is_none());
+        for (offset, value) in [
+            (0x24, 1 << 3),
+            (0x28, 1 << 7),
+            (0x58, 3 << 11),
+            (0x04, (1 << 4) | (1 << 5)),
+        ] {
+            q.post(SimAction::Write, base + offset, value, 2);
+            q.process_pending();
+        }
+        assert!(!q.twis[0].busy);
+        assert_eq!((q.arena.irq_number, q.arena.irq_level), (49, 1));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::canvas::events::Change;
 use crate::canvas::geom::{self, to_grid as snap_point};
-use crate::canvas::{Canvas, Point};
+use crate::canvas::{Canvas, Item, Point};
 use crate::components::{
     Adc, Aip31068, Ammeter, AnalogMux, AndGate, AudioOut, Battery, BcdTo7Segment, BcdToDec,
     BinCounter, Bjt, BufferGate, Bus, Capacitor, Clock, Comparator, Component, ComponentChange,
@@ -1072,13 +1072,37 @@ impl Canvas {
     /// Place a catalog type at a scene point. `spec` is `name,compType` (C++
     /// mime) or just the type. Unknown types are ignored.
     pub fn add_component_at(&mut self, spec: &str, scene: Point) -> Change {
-        self.push_undo();
+        self.add_component_at_rotated(spec, scene, 0.0)
+    }
+
+    /// Create an isolated component for rendering a placement preview.
+    pub fn placement_preview(&self, spec: &str) -> Option<Item> {
+        let mut preview = Canvas::empty();
+        preview.catalog = self.catalog.clone();
+        preview.project_dir = self.project_dir.clone();
+        preview.file_path = self.file_path.clone();
+        preview.scene.next_ids = self.scene.next_ids.clone();
+        for item in self.scene.items() {
+            preview.scene.record_id(&item.id);
+        }
+        if !preview.scene_add_component_spec(spec, Point::zero()) {
+            return None;
+        }
+        preview.scene.items().last().cloned()
+    }
+
+    /// Place a component with its initial orientation in a single undo step.
+    pub fn add_component_at_rotated(&mut self, spec: &str, scene: Point, rotation: f64) -> Change {
+        let snapshot = self.snapshot();
         let p = snap_point(scene);
         let added = self.scene_add_component_spec(spec, p);
         if !added {
-            self.history.undo.pop();
             return Change::default();
         }
+        if let Some(item) = self.scene.items_mut().last_mut() {
+            item.rotation = rotation;
+        }
+        self.push_undo_snapshot(snapshot);
         let id = self
             .scene
             .items()

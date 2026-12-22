@@ -1,12 +1,76 @@
 //! Canvas selection clipboard, cut/copy/paste, and geometric transformations.
 
+use std::path::{self, Path};
+
 use crate::canvas::board_layout;
 use crate::canvas::events::Change;
+use crate::canvas::files;
 use crate::canvas::geom::to_grid as snap_point;
-use crate::canvas::{Canvas, Point};
+use crate::canvas::{Canvas, Point, Scene};
 use crate::components::ComponentChange;
 
 impl Canvas {
+    /// Serialize a selection for transfer to another application instance.
+    pub fn selection_for_clipboard(&self) -> crate::Result<Option<(String, Point)>> {
+        let directory = self
+            .file_path
+            .as_deref()
+            .and_then(|path| Path::new(path).parent())
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = path::absolute(directory)?;
+        let directory = directory
+            .to_str()
+            .ok_or_else(|| crate::Error::Parse("source directory is not valid UTF-8".into()))?;
+        let Some(source) = self.scene.selection_to_circ1_with_origin(Some(directory)) else {
+            return Ok(None);
+        };
+        files::validate_circuit_transfer(&source)?;
+        let rect = self.scene.selected_rect();
+        let origin = if rect.is_null() {
+            self.last_scene()
+        } else {
+            rect.center()
+        };
+        Ok(Some((source, snap_point(origin))))
+    }
+
+    /// Paste a validated external selection as a single undoable edit.
+    pub fn paste_from_clipboard(
+        &mut self,
+        source: &str,
+        origin: Point,
+        position: Point,
+    ) -> crate::Result<Change> {
+        if self.running.is_some() || self.board_layout.is_some() {
+            return Err(crate::Error::Parse("circuit editing is unavailable".into()));
+        }
+        if !origin.x.is_finite()
+            || !origin.y.is_finite()
+            || !position.x.is_finite()
+            || !position.y.is_finite()
+        {
+            return Err(crate::Error::Parse("invalid clipboard coordinates".into()));
+        }
+        files::validate_circuit_transfer(source)?;
+        let incoming = Scene::from_circ1_with(source, &self.search())?;
+        let snapshot = self.snapshot();
+        if !self
+            .scene
+            .paste_scene(incoming, snap_point(position).sub(origin))
+        {
+            return Err(crate::Error::Parse(
+                "clipboard contains no components".into(),
+            ));
+        }
+        self.push_undo_snapshot(snapshot);
+        self.resolve_shape_images();
+        self.dirty.mark_full();
+        let mut change = Change::edit();
+        change.merge(self.refresh_sim());
+        Ok(change)
+    }
+
     pub fn copy_selection(&mut self) -> bool {
         let Some(src) = self.scene.selection_to_circ1() else {
             return false;

@@ -50,6 +50,43 @@ pub fn decode_package_background(bg: &str, dirs: &[&Path]) -> Option<Arc<ImageBu
     None
 }
 
+pub(crate) fn decode_sourced_background(
+    package: &Package,
+    origin: &Path,
+    nested_dir: Option<&Path>,
+) -> Option<Arc<ImageBuf>> {
+    let base = nested_dir.unwrap_or(origin);
+    let mut dirs = Vec::new();
+    if let Some(dir) = nested_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    if !package.package_file.trim().is_empty() {
+        let package_path = base.join(&package.package_file);
+        if let Some(dir) = package_path.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs.push(origin.to_path_buf());
+    let background = package.background.trim();
+    for dir in dirs {
+        let path = dir.join(background);
+        if let Some(path) = path.to_str() {
+            if let Some(image) = decode_package_background(path, &[]) {
+                return Some(image);
+            }
+        }
+    }
+    if background.len() >= 16
+        && background.len() % 2 == 0
+        && background.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        if let Some(image) = decode_package_background(background, &[]) {
+            return Some(image);
+        }
+    }
+    decode_package_background(&package.bckgnd_data, &[])
+}
+
 /// Package footprint container item for the Package Designer.
 #[derive(Clone, Debug)]
 pub struct SubPackage {
@@ -105,11 +142,17 @@ impl SubPackage {
         if let Some(d) = pkg_parent {
             dirs.push(d);
         }
+
         if let Some(d) = extra_dir {
             dirs.push(d);
         }
         self.background_pixmap = decode_package_background(&self.package.background, &dirs)
             .or_else(|| decode_package_background(&self.package.bckgnd_data, &[]));
+        self.background_pixmap.is_some()
+    }
+
+    pub(crate) fn resolve_background_from_origin(&mut self, origin: &Path) -> bool {
+        self.background_pixmap = decode_sourced_background(&self.package, origin, None);
         self.background_pixmap.is_some()
     }
 

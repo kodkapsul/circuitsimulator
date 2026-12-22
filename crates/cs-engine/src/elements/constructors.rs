@@ -700,6 +700,7 @@ impl Comp {
                 baud_rate,
                 data_bits: data_bits.clamp(5, 9),
                 stop_bits: stop_bits.clamp(1, 2),
+                auto_open: false,
                 uart: SerialUart::default(),
             },
         }

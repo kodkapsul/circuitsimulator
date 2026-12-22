@@ -8771,6 +8771,10 @@ Value: %4
         <translation>Auto-close</translation>
     </message>
     <message>
+        <source>Average Speed:</source>
+        <translation>Average Speed:</translation>
+    </message>
+    <message>
         <source>Automatically track and scroll to active Program Counter in memory views</source>
         <translation>Automatically track and scroll to active Program Counter in memory views</translation>
     </message>

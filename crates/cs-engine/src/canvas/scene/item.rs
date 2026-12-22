@@ -117,6 +117,8 @@ pub struct ProgrammableDevice {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub id: String,
+    /// Origin directory for resources belonging to an imported component.
+    pub source_dir: Option<String>,
     pub x: f64,
     pub y: f64,
     pub selected: bool,
@@ -156,8 +158,41 @@ impl Item {
         let id = id.into();
         let kind = kind.into();
         let default_show_prop = kind.default_show_prop().to_string();
+        let show_val = matches!(
+            &kind,
+            Part::Resistor(_)
+                | Part::Potentiometer(_)
+                | Part::ResistorDip(_)
+                | Part::Capacitor(_)
+                | Part::ElCapacitor(_)
+                | Part::Inductor(_)
+                | Part::VoltReg(_)
+                | Part::Rail(_)
+                | Part::VoltSource(_)
+                | Part::CurrSource(_)
+        );
+        let show_id = matches!(
+            &kind,
+            Part::DcMotor(_)
+                | Part::Stepper(_)
+                | Part::Servo(_)
+                | Part::TouchPad(_)
+                | Part::Pcd8544(_)
+                | Part::Pcf8833(_)
+                | Part::Ks0108(_)
+                | Part::Aip31068(_)
+                | Part::Hd44780(_)
+                | Part::Ssd1306(_)
+                | Part::Sh1107(_)
+                | Part::TftDisplay(_)
+                | Part::Max72xx(_)
+                | Part::Mcu(_)
+                | Part::Subcircuit(_)
+                | Part::SubPackage(_)
+        );
         let mut it = Self {
             id: id.clone(),
+            source_dir: None,
             x,
             y,
             selected: false,
@@ -165,11 +200,11 @@ impl Item {
             hflip: 1,
             vflip: 1,
             label: id,
-            show_id: false,
+            show_id,
             label_x: 0.0,
             label_y: 0.0,
             label_rot: 0,
-            show_val: false,
+            show_val,
             show_prop: default_show_prop,
             val_x: 0.0,
             val_y: 0.0,
@@ -204,6 +239,7 @@ impl Item {
 
     pub fn graphic_attrs(&self) -> crate::components::ser::GraphicAttrs {
         crate::components::ser::GraphicAttrs {
+            source_dir: self.source_dir.clone(),
             pos: Some((self.x, self.y)),
             rotation: self.rotation,
             hflip: self.hflip,
@@ -393,7 +429,9 @@ impl Item {
     }
 
     pub fn val_label_text(&self) -> String {
-        if self.show_prop.is_empty() {
+        if self.show_prop.is_empty()
+            || (matches!(&self.kind, Part::Tunnel(_)) && self.show_prop == "Name")
+        {
             return String::new();
         }
         self.prop_text(&self.show_prop).unwrap_or_default()

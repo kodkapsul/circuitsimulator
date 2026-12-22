@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use super::sensors::{Drive, uart_bit_ps};
 use crate::serial;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct SerialUart {
     pub tx_high: bool,
     pub last_rx_high: bool,
@@ -22,6 +22,28 @@ pub struct SerialUart {
     pub tx_left: u8,
     pub tx_due: Option<u64>,
     pub tx_queue: VecDeque<u8>,
+    pub host_connected: bool,
+    pub host_received: VecDeque<u8>,
+}
+
+impl Clone for SerialUart {
+    fn clone(&self) -> Self {
+        Self {
+            tx_high: self.tx_high,
+            last_rx_high: self.last_rx_high,
+            rx_on: self.rx_on,
+            rx_bit: self.rx_bit,
+            rx_byte: self.rx_byte,
+            rx_stop_ok: self.rx_stop_ok,
+            rx_due: self.rx_due,
+            tx_shift: self.tx_shift,
+            tx_left: self.tx_left,
+            tx_due: self.tx_due,
+            tx_queue: self.tx_queue.clone(),
+            host_connected: false,
+            host_received: VecDeque::new(),
+        }
+    }
 }
 
 impl Default for SerialUart {
@@ -38,12 +60,24 @@ impl Default for SerialUart {
             tx_left: 0,
             tx_due: None,
             tx_queue: VecDeque::new(),
+            host_connected: false,
+            host_received: VecDeque::new(),
         }
     }
 }
 
 impl SerialUart {
-    fn load_tx_frame(&mut self, byte: u8, data_bits: usize, stop_bits: usize) {
+    pub(crate) fn clone_runtime(&self) -> Self {
+        let mut copy = self.clone();
+        copy.host_connected = self.host_connected;
+        copy.host_received = self.host_received.clone();
+        copy
+    }
+
+    fn load_tx_frame(&mut self, comp_id: &str, byte: u8, data_bits: usize, stop_bits: usize) {
+        serial::publish_in(&format!("{comp_id}:Serial"), byte);
+        serial::publish_in(&format!("{comp_id}:Terminal"), byte);
+        serial::publish_in(comp_id, byte);
         let d = data_bits.clamp(5, 9) as u8;
         let s = stop_bits.clamp(1, 2) as u8;
         let data_mask = (1u16 << d) - 1;
@@ -72,7 +106,7 @@ impl SerialUart {
         // Start TX if idle and bytes are queued
         if self.tx_left == 0 && self.tx_due.is_none() {
             if let Some(byte) = self.tx_queue.pop_front() {
-                self.load_tx_frame(byte, data_bits, stop_bits);
+                self.load_tx_frame(comp_id, byte, data_bits, stop_bits);
                 changed |= self.apply_tx_bit();
                 self.tx_due = Some(t.saturating_add(bit));
             }
@@ -128,6 +162,9 @@ impl SerialUart {
                             self.rx_due = None;
                             if self.rx_stop_ok {
                                 let out_byte = (self.rx_byte & 0xFF) as u8;
+                                if self.host_connected {
+                                    self.host_received.push_back(out_byte);
+                                }
                                 let mon_id = format!("{comp_id}:Serial");
                                 let term_id = format!("{comp_id}:Terminal");
                                 serial::publish_out(&mon_id, out_byte);
@@ -154,7 +191,7 @@ impl SerialUart {
                     changed |= self.apply_tx_bit();
                     self.drain_host_send(comp_id);
                     if let Some(byte) = self.tx_queue.pop_front() {
-                        self.load_tx_frame(byte, data_bits, stop_bits);
+                        self.load_tx_frame(comp_id, byte, data_bits, stop_bits);
                         changed |= self.apply_tx_bit();
                         self.tx_due = Some(t.saturating_add(bit));
                     } else {
@@ -181,13 +218,17 @@ impl SerialUart {
         if self.tx_left == 0 && self.tx_due.is_none() {
             if let Some(byte) = self.tx_queue.pop_front() {
                 let bit = uart_bit_ps(baud);
-                self.load_tx_frame(byte, data_bits, stop_bits);
+                self.load_tx_frame(comp_id, byte, data_bits, stop_bits);
                 let changed = self.apply_tx_bit();
                 self.tx_due = Some(t.saturating_add(bit));
                 return self.make_drive(changed);
             }
         }
         Drive::QUIET
+    }
+
+    pub fn enqueue_host_bytes(&mut self, bytes: impl IntoIterator<Item = u8>) {
+        self.tx_queue.extend(bytes);
     }
 
     fn drain_host_send(&mut self, comp_id: &str) {

@@ -101,6 +101,17 @@ fn hex_load_then_execute() {
 }
 
 #[test]
+fn rejected_hex_preserves_existing_flash() {
+    let mut device = running();
+    device.load_words(&[0x3055, 0x2801]);
+    let before = device.flash_words().to_vec();
+    assert!(device.load_hex(":020000000100FD\ninvalid\n").is_err());
+    assert_eq!(device.flash_words(), before);
+    assert!(device.load_hex(":020000000100FD\n").is_err());
+    assert_eq!(device.flash_words(), before);
+}
+
+#[test]
 fn freq_ps_tick() {
     let d = running();
     // inst_cycle=4, freq=4e6 → psTick = 1e12 * 4 / 4e6 = 1e6

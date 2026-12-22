@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::props::{PropDef, PropError, PropValue, expect_bool, expect_float, expect_string};
-use super::sub_package::decode_package_background;
+use super::sub_package::{decode_package_background, decode_sourced_background};
 use super::{CompPin, Component, ComponentChange, Part, Stampable};
 use crate::canvas::draw::{Color, Draw, PaintCtx, parse_hex};
 use crate::canvas::{ImageBuf, Item, Point, Rect, Scene, map_rect, map_scene};
@@ -144,6 +144,7 @@ impl Subcircuit {
         if let Some(d) = nested_parent {
             dirs.push(d);
         }
+
         let pkg_parent = (!self.package.package_file.trim().is_empty())
             .then(|| Path::new(self.package.package_file.trim()).parent())
             .flatten()
@@ -159,6 +160,15 @@ impl Subcircuit {
         }
         self.background_pixmap = decode_package_background(&self.package.background, &dirs)
             .or_else(|| decode_package_background(&self.package.bckgnd_data, &[]));
+        self.background_pixmap.is_some()
+    }
+
+    pub(crate) fn resolve_background_from_origin(&mut self, origin: &Path) -> bool {
+        let nested_dir = self
+            .nested_path
+            .as_deref()
+            .and_then(|path| Path::new(path).parent());
+        self.background_pixmap = decode_sourced_background(&self.package, origin, nested_dir);
         self.background_pixmap.is_some()
     }
 

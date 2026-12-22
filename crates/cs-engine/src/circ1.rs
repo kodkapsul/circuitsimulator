@@ -1,6 +1,7 @@
 //! Native `.circ1` format parser, serializer, and component factory map.
 
 use std::cell::Cell;
+use std::path::Path;
 
 use crate::components::{Component, Mcu, Part, PropError};
 use crate::elements::{Comp, Kind};
@@ -26,6 +27,7 @@ pub use write_circ1 as write_circuit_v3;
 #[derive(Clone, Debug)]
 pub struct ParsedItem {
     pub comp: Comp,
+    pub source_dir: Option<String>,
     /// Scene position from `Pos="x,y"`, if present.
     pub pos: Option<(f64, f64)>,
     pub rotation: f64,
@@ -113,6 +115,7 @@ pub fn parse_board_placement(attrs: &[(String, String)]) -> Option<BoardPlacemen
 /// Shared graphic attributes written beside the type's [`crate::components::PropDef`] list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphicAttrs {
+    pub source_dir: Option<String>,
     pub pos: Option<(f64, f64)>,
     pub rotation: f64,
     pub hflip: i32,
@@ -133,6 +136,7 @@ pub struct GraphicAttrs {
 impl Default for GraphicAttrs {
     fn default() -> Self {
         Self {
+            source_dir: None,
             pos: None,
             rotation: 0.0,
             hflip: 1,
@@ -162,6 +166,9 @@ impl GraphicAttrs {
 
     fn write_attrs(&self) -> String {
         let mut s = String::new();
+        if let Some(dir) = &self.source_dir {
+            s.push_str(&format!(" SourceDir=\"{}\"", escape_xml_attr(dir)));
+        }
         if let Some((x, y)) = self.pos {
             s.push_str(&format!(" Pos=\"{}\"", fmt_pos(x, y)));
         }
@@ -221,6 +228,7 @@ impl GraphicAttrs {
 
     fn from_attrs(attrs: &[(String, String)]) -> Self {
         let mut g = Self::default();
+        g.source_dir = prop(attrs, "SourceDir").map(unescape_xml_attr);
         g.pos = prop(attrs, "Pos").and_then(parse_point).or_else(|| {
             let x = prop(attrs, "x")?.parse::<f64>().ok()?;
             let y = prop(attrs, "y")?.parse::<f64>().ok()?;
@@ -1353,7 +1361,7 @@ fn escape_xml_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn unescape_xml_attr(s: &str) -> String {
+pub(crate) fn unescape_xml_attr(s: &str) -> String {
     s.replace("&quot;", "\"")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1558,7 +1566,23 @@ pub fn to_parsed_circuit(parsed: ParsedCirc1) -> ParsedCircuit {
             },
             other => {
                 let mut tmp = Circuit::new();
-                other.add_to_circuit(&it.circ_id, &mut tmp);
+                let mut part = other.clone();
+                if let Some(dir) = it.graphic.source_dir.as_deref() {
+                    match &mut part {
+                        Part::SdCard(sd) if !sd.file.is_empty() => {
+                            sd.file = Path::new(dir).join(&sd.file).to_string_lossy().into_owned();
+                        }
+                        Part::WaveGen(wave) if !wave.file.is_empty() => {
+                            let path = Path::new(dir).join(&wave.file);
+                            wave.wav_data = crate::wav::WavData::from_file(&path)
+                                .ok()
+                                .map(|wav| wav.samples);
+                            wave.file = path.to_string_lossy().into_owned();
+                        }
+                        _ => {}
+                    }
+                }
+                part.add_to_circuit(&it.circ_id, &mut tmp);
                 let Some(mut comp) = tmp.components().first().cloned() else {
                     continue;
                 };
@@ -1570,6 +1594,7 @@ pub fn to_parsed_circuit(parsed: ParsedCirc1) -> ParsedCircuit {
         let main_comp = it.graphic.main_comp || matches!(&it.part, Part::Mcu(m) if m.is_main_comp);
         items.push(ParsedItem {
             comp,
+            source_dir: it.graphic.source_dir,
             pos: it.graphic.pos,
             rotation: it.graphic.rotation,
             hflip: it.graphic.hflip,

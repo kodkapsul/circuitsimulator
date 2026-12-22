@@ -1,0 +1,18 @@
+<circuit version="1.0.0" rev="0" stepSize="1000000" stepsPS="1000000" NLsteps="100000" reaStep="1000000" animate="1" anicurr="1" ansi="0" width="3200" height="2400" >
+<item itemtype="Tunnel" CircId="Tunnel-3" Name="RX" IsBus="false" Pos="-100,-68" rotation="180" ShowVal="true" ShowProp="Name" valLabPos="-42.34000015258789,-5" />
+<item itemtype="Tunnel" CircId="Tunnel-4" Name="TX" IsBus="false" SourceDir="D:\projeler\rust\circuitsimulator" Pos="-100,-76" rotation="180" ShowVal="true" ShowProp="Name" valLabPos="-41.763999938964844,-5" />
+<item itemtype="SerialTerm" CircId="SerialTerm-1" Baud="115200" DataBits="8" StopBits="1" Pos="16,-52" />
+<item itemtype="Resistor" CircId="Resistor-1" Resistance="330 Ω" ShowBands="true" Pos="-40,12" ShowVal="true" ShowProp="Resistance" />
+<item itemtype="Ground" CircId="Ground-1" Pos="-8,48" />
+<item itemtype="Led" CircId="Led-1" Color="Yellow" Grounded="false" Threshold="2.4 V" MaxCurrent="30 mA" Resistance="600 mΩ" Pos="-84,12" ShowProp="Color" />
+<item itemtype="Tunnel" CircId="Tunnel-5" Name="TX" IsBus="false" Pos="-16,-60" ShowVal="true" ShowProp="Name" valLabPos="-42.34000015258789,-5" />
+<item itemtype="Tunnel" CircId="Tunnel-6" Name="RX" IsBus="false" SourceDir="D:\projeler\rust\CircuitSimulator\samples" Pos="-16,-44" ShowVal="true" ShowProp="Name" valLabPos="-41.763999938964844,-5" />
+<item itemtype="Subcircuit" CircId="devkitC-1" LogicSymbol="false" Package="devkitC_v4" Device="devkitC" Program="D:\projeler\rust\CircuitSimulator\samples\firmware_merged.bin" Pos="-200,-124" ShowId="true" />
+<item itemtype="Connector" CircId="Connector-5" startpinid="Resistor-1-rPin" endpinid="Ground-1-Gnd" pointList="-24,12,-8,12,-8,32" />
+<item itemtype="Connector" CircId="Connector-7" startpinid="Led-1-rPin" endpinid="Resistor-1-lPin" pointList="-68,12,-56,12" />
+<item itemtype="Connector" CircId="Connector-8" startpinid="Tunnel-5-pin" endpinid="SerialTerm-1-rx" pointList="-16,-60,-8,-60" />
+<item itemtype="Connector" CircId="Connector-9" startpinid="Tunnel-6-pin" endpinid="SerialTerm-1-tx" pointList="-16,-44,-8,-44" />
+<item itemtype="Connector" CircId="Connector-10" startpinid="devkitC-1-TX" endpinid="Tunnel-4-pin" pointList="-112,-76,-100,-76" />
+<item itemtype="Connector" CircId="Connector-11" startpinid="devkitC-1-RX" endpinid="Tunnel-3-pin" pointList="-112,-68,-100,-68" />
+<item itemtype="Connector" CircId="Connector-12" startpinid="devkitC-1-G02" endpinid="Led-1-lPin" pointList="-112,12,-100,12" />
+</circuit>

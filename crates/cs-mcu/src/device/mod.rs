@@ -125,6 +125,11 @@ impl Device {
                 .twis
                 .iter()
                 .any(|t| !t.tx_log.is_empty() || !t.rx_log.is_empty())
+            || self
+                .host
+                .spis
+                .iter()
+                .any(|s| !s.tx_log.is_empty() || !s.rx_log.is_empty())
     }
 
     pub fn take_usart_tx_bytes(&mut self, idx: usize) -> Vec<u8> {
@@ -162,6 +167,22 @@ impl Device {
     pub fn take_twi_rx_bytes(&mut self, idx: usize) -> Vec<u8> {
         if let Some(t) = self.host.twis.get_mut(idx) {
             std::mem::take(&mut t.rx_log)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn take_spi_tx_bytes(&mut self, idx: usize) -> Vec<u8> {
+        if let Some(spi) = self.host.spis.get_mut(idx) {
+            std::mem::take(&mut spi.tx_log)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn take_spi_rx_bytes(&mut self, idx: usize) -> Vec<u8> {
+        if let Some(spi) = self.host.spis.get_mut(idx) {
+            std::mem::take(&mut spi.rx_log)
         } else {
             Vec::new()
         }
@@ -945,12 +966,9 @@ impl Device {
     }
 
     pub fn load_hex(&mut self, src: &str) -> Result<()> {
-        load_hex(
-            src,
-            &mut self.host.prog,
-            false,
-            u32::from(self.word_size) * 8,
-        )?;
+        let mut program = self.host.prog.clone();
+        load_hex(src, &mut program, false, u32::from(self.word_size) * 8)?;
+        self.host.prog = program;
         Ok(())
     }
 

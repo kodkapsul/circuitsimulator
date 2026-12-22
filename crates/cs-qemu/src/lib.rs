@@ -33,7 +33,7 @@ pub fn shm_key(pid: u32, id: &str) -> String {
 }
 
 /// Look up `qemu-system-xtensa` the same way `Esp32` does: env, then
-/// `data/bin` next to the executable / cwd.
+/// the bundled cosim directory, then `data/bin` next to the executable / cwd.
 pub fn qemu_xtensa_path() -> Option<std::path::PathBuf> {
     find_qemu("qemu-system-xtensa")
 }
@@ -63,6 +63,12 @@ pub fn qemu_search_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("CS_QEMU_DIR") {
         dirs.push(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("data").join("qemu-cosim").join("bin"));
+            dirs.push(dir.join("..").join("data").join("qemu-cosim").join("bin"));
+        }
     }
     if let Some(data) = dirs::data_dir() {
         let root = data.join("Circuit Simulator");
@@ -195,5 +201,20 @@ mod tests {
                     || d.ends_with("resources\\qemu-cosim\\build\\out")),
             "expected ancestor walk to include qemu-cosim/build/out, got {dirs:?}"
         );
+    }
+
+    #[test]
+    fn bundled_cosim_precedes_legacy_executable_directory() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let bundled = dir.join("data").join("qemu-cosim").join("bin");
+        let legacy = dir.join("data").join("bin");
+        let dirs = qemu_search_dirs();
+        let bundled_index = dirs.iter().position(|d| d == &bundled).unwrap();
+        let legacy_index = dirs.iter().position(|d| d == &legacy).unwrap();
+        assert!(bundled_index < legacy_index);
+        if let Some(override_dir) = std::env::var_os("CS_QEMU_DIR") {
+            assert_eq!(dirs.first(), Some(&std::path::PathBuf::from(override_dir)));
+        }
     }
 }

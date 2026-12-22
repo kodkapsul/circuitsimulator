@@ -602,6 +602,7 @@ pub enum Kind {
         baud_rate: u32,
         data_bits: usize,
         stop_bits: usize,
+        auto_open: bool,
         uart: crate::digital::SerialUart,
     },
     SerialTerm {

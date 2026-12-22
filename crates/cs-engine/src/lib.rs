@@ -99,6 +99,7 @@ pub enum Error {
     Singular,
     NotConverged,
     Export(String),
+    Serial(String),
     Io(std::io::Error),
 }
 
@@ -109,6 +110,7 @@ impl std::fmt::Display for Error {
             Error::Singular => write!(f, "could not solve matrix"),
             Error::NotConverged => write!(f, "nonlinear solver did not converge"),
             Error::Export(msg) => write!(f, "{msg}"),
+            Error::Serial(msg) => write!(f, "{msg}"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }

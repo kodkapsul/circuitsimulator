@@ -6,9 +6,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::canvas::{Point, Rect, map_rect};
-use crate::catalog::Catalog;
+use crate::catalog::{self, Catalog};
 use crate::circ1::{self, BoardPlacement, ParsedCircuit};
 use crate::compat::simulide;
 use crate::components::Part;
@@ -57,6 +58,8 @@ pub struct SubcSearch {
     pub memory_script: HashMap<String, String>,
     /// C++ `ComponentList` itemlib maps (`getDataFile` / `getFileDir`).
     pub catalog: Catalog,
+    source_catalogs: Arc<Mutex<HashMap<(PathBuf, Vec<PathBuf>), (Catalog, Catalog)>>>,
+    source_origin: bool,
 }
 
 impl SubcSearch {
@@ -70,6 +73,49 @@ impl SubcSearch {
             circuit_dir,
             ..Self::default()
         }
+    }
+
+    pub fn with_source_dir(&self, source_dir: Option<&str>) -> Self {
+        let mut search = self.clone();
+        if let Some(dir) = source_dir {
+            let path = PathBuf::from(dir);
+            let shared_dirs: Vec<_> = self
+                .data_dirs
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .cloned()
+                .collect();
+            let key = (path.clone(), shared_dirs.clone());
+            let mut cached = self
+                .source_catalogs
+                .lock()
+                .expect("source catalog cache poisoned");
+            let catalog = match cached.get(&key) {
+                Some((base, catalog)) if base.same_instance(&self.catalog) => catalog.clone(),
+                _ => {
+                    let mut catalog = catalog::local_subcircuits(None, Some(dir));
+                    for root in &shared_dirs {
+                        catalog.load_local_subcircuits(root, None);
+                        catalog.load_local_subcircuits(&root.join("data"), None);
+                    }
+                    // Destination-local resources must not shadow transferred components.
+                    for item in self.catalog.items().iter().filter(|item| !item.is_custom) {
+                        catalog.insert(item.clone());
+                    }
+                    cached.insert(key, (self.catalog.clone(), catalog.clone()));
+                    catalog
+                }
+            };
+            search.data_dirs = shared_dirs;
+            search.circuit_dir = Some(path);
+            search.catalog = catalog;
+            search.source_origin = true;
+        }
+        search
+    }
+
+    pub(crate) fn prefers_source_catalog(&self, name: &str) -> bool {
+        self.source_origin && self.catalog.get(name).is_some_and(|item| item.is_custom)
     }
 
     pub fn with_memory(mut self, device: impl Into<String>, src: impl Into<String>) -> Self {
@@ -117,6 +163,8 @@ impl SubcSearch {
             memory_mcu: self.memory_mcu.clone(),
             memory_script: self.memory_script.clone(),
             catalog: self.catalog.clone(),
+            source_catalogs: Arc::clone(&self.source_catalogs),
+            source_origin: self.source_origin,
         }
     }
 }
@@ -141,20 +189,54 @@ pub fn resolve_subc(device: &str, search: &SubcSearch) -> Option<ResolvedSubc> {
     if let Some(d) = &search.circuit_dir {
         dirs.push(d.clone());
     }
-    for d in &search.data_dirs {
-        if !dirs.contains(d) {
-            dirs.push(d.clone());
+    let source_catalog_only = search.prefers_source_catalog(device);
+    if source_catalog_only {
+        if let Some(dir) = search.catalog.file_dir(device) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
     }
-    if let Some(dir) = search.catalog.file_dir(device) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
+    if !source_catalog_only {
+        for d in &search.data_dirs {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        if let Some(dir) = search.catalog.file_dir(device) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
     }
     for dir in dirs {
         for cand in candidate_files(&dir, device) {
             if cand.is_file() {
-                if let Ok(src) = std::fs::read_to_string(&cand) {
+                if search.catalog.get(device).is_some()
+                    && search.catalog.file_dir(device).as_ref() != Some(&dir)
+                    && !catalog::has_subcircuit_package(&cand, device)
+                {
+                    continue;
+                }
+                if let Ok(mut src) = std::fs::read_to_string(&cand) {
+                    if search.catalog.get(device).is_some_and(|item| {
+                        !item.is_custom && cand.parent() == Some(item.dir().as_path())
+                    }) {
+                        if let Some(program) = nested_mcu_program(&src) {
+                            let path = Path::new(&program);
+                            let foreign_drive = program.as_bytes().get(1) == Some(&b':')
+                                && program
+                                    .as_bytes()
+                                    .first()
+                                    .is_some_and(u8::is_ascii_alphabetic);
+                            if (path.has_root() || foreign_drive) && !path.is_file() {
+                                crate::logging::log_default(format!(
+                                    "Ignoring missing firmware path in component {device}: {program}"
+                                ));
+                                src = set_nested_mcu_program(&src, None, "");
+                            }
+                        }
+                    }
                     return Some(ResolvedSubc {
                         src,
                         path: Some(cand),
@@ -395,6 +477,8 @@ pub fn expand_parsed(
     let mut links: Vec<(String, Vec<String>)> = Vec::new();
     let mut skipped = parsed.skipped;
     for item in parsed.items {
+        let item_search = search.with_source_dir(item.source_dir.as_deref());
+        let search = &item_search;
         let item_links = item.links;
         match item.comp.kind {
             Kind::McuItem(ref spec) => {

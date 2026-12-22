@@ -8765,6 +8765,10 @@ Değer: %4
         <translation>Otomatik kapat</translation>
     </message>
     <message>
+        <source>Average Speed:</source>
+        <translation>Ortalama Hız:</translation>
+    </message>
+    <message>
         <source>Automatically track and scroll to active Program Counter in memory views</source>
         <translation>Bellek görünümlerinde etkin Program Sayacını otomatik izle ve kaydır</translation>
     </message>

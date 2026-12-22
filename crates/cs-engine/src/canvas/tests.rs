@@ -1,5 +1,6 @@
 //! Canvas unit and regression tests.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -8,6 +9,95 @@ use crate::canvas::geom::to_grid as snap_point;
 use crate::canvas::scene::HitTarget;
 use crate::components::ComponentChange;
 use crate::debug::{BreakReason, DebugSession, SourceLocation};
+
+#[test]
+fn new_component_labels_follow_defaults_and_existing_files_keep_their_visibility() {
+    let mut canvas = Canvas::empty();
+    assert!(canvas.add_component_at("Resistor", Point::zero()).items);
+    assert!(
+        canvas
+            .add_component_at("Battery", Point::new(40.0, 0.0))
+            .items
+    );
+    assert!(
+        canvas
+            .add_component_at("PCD8544", Point::new(80.0, 0.0))
+            .items
+    );
+    let resistor = &canvas.scene().items()[0];
+    assert!(resistor.show_val);
+    assert_eq!(resistor.show_prop, "Resistance");
+    assert!(!resistor.val_label_text().is_empty());
+    let battery = &canvas.scene().items()[1];
+    assert!(!battery.show_val);
+    assert!(!battery.show_id);
+    assert!(canvas.scene().items()[2].show_id);
+    assert!(
+        canvas
+            .add_component_at("VarResistor", Point::new(120.0, 0.0))
+            .items
+    );
+    assert!(!canvas.scene().items()[3].show_val);
+
+    let saved = canvas.to_circ1();
+    let mut loaded = Canvas::empty();
+    loaded.load_circ1(&saved, None).unwrap();
+    assert!(loaded.scene().items()[0].show_val);
+    assert!(!loaded.scene().items()[1].show_val);
+    assert!(loaded.scene().items()[2].show_id);
+    loaded
+        .load_circ1(
+            "<circuit version=\"1.0.0\">\n<item itemtype=\"Resistor\" CircId=\"Resistor-1\" />\n</circuit>",
+            None,
+        )
+        .unwrap();
+    assert!(!loaded.scene().items()[0].show_val);
+    assert!(!loaded.scene().items()[0].show_id);
+}
+
+#[test]
+fn placement_preview_and_rotation_do_not_change_history_until_placement() {
+    let mut canvas = Canvas::empty();
+    let before = canvas.to_circ1();
+    let preview = canvas.placement_preview("Resistor").unwrap();
+    assert!(!preview.pins().is_empty());
+    assert!(preview.show_val);
+    assert_eq!(canvas.to_circ1(), before);
+    assert!(!canvas.can_undo());
+    assert!(canvas.placement_preview("unknown").is_none());
+    let point = Point::new(35.0, 21.0);
+    assert!(
+        canvas
+            .add_component_at_rotated("Resistor", point, 90.0)
+            .items
+    );
+    let placed = &canvas.scene().items()[0];
+    assert_eq!(placed.id, preview.id);
+    assert_eq!(placed.rotation, 90.0);
+    assert_eq!(placed.position(), snap_point(point));
+    assert_eq!(placed.pins().len(), preview.pins().len());
+    canvas.undo();
+    assert!(canvas.scene().items().is_empty());
+    canvas.redo();
+    assert_eq!(canvas.scene().items()[0].rotation, 90.0);
+}
+
+#[test]
+fn chip_label_visibility_is_reflected_in_shared_rendering() {
+    let mut canvas = Canvas::empty();
+    canvas.set_view_size(640.0, 480.0);
+    assert!(canvas.add_component_at("SubPackage", Point::zero()).items);
+    let id = canvas.scene().items()[0].id.clone();
+    canvas.set_prop_label_for(&id, "UniqueChipLabel".into());
+    assert!(canvas.scene().items()[0].show_id);
+    let svg = svg_string(&canvas, &Palette::light());
+    assert!(svg.contains(">UniqueChipLabel</text>"));
+    canvas.set_prop_show_id_for(&id, false);
+    let svg = svg_string(&canvas, &Palette::light());
+    assert!(!svg.contains(">UniqueChipLabel</text>"));
+    canvas.undo();
+    assert!(canvas.scene().items()[0].show_id);
+}
 
 #[test]
 fn latch_trigger_none_drops_clock_wire() {
@@ -872,6 +962,22 @@ fn copy_paste_new_ids() {
     assert!((c.scene.items()[1].x - 40.0).abs() < 1e-9);
     c.undo();
     assert_eq!(c.scene.items().len(), 1);
+}
+
+#[test]
+fn failed_component_placement_keeps_redo() {
+    let mut canvas = Canvas::empty();
+    assert!(canvas.add_component_at("Resistor", Point::zero()).items);
+    canvas.undo();
+    assert!(canvas.can_redo());
+    assert!(
+        !canvas
+            .add_component_at("missing-component", Point::zero())
+            .items
+    );
+    assert!(canvas.can_redo());
+    canvas.redo();
+    assert_eq!(canvas.scene.items().len(), 1);
 }
 
 #[test]
@@ -2186,6 +2292,56 @@ fn test_selected_item_uarts() {
         uarts,
         vec!["USART1", "USART2", "USART3", "SPI1", "SPI2", "I2C1", "I2C2"]
     );
+}
+
+#[test]
+fn label_drag_takes_precedence_over_overlapping_resize_handle() {
+    let mut canvas = Canvas::empty();
+    canvas.set_view_size(800.0, 600.0);
+    canvas.scene.add_shape("Rectangle", 100.0, 100.0);
+    canvas.select_only(0);
+    let item = &canvas.scene.items()[0];
+    let spec = item.kind.resize_spec().unwrap();
+    let local = spec.handle_local_pos(ResizeCorner::BottomRight, canvas.viewport().zoom());
+    let handle = item.map_local(local);
+    let item = &mut canvas.scene.items_mut()[0];
+    item.show_id = true;
+    item.custom_label_pos = true;
+    item.label_x = local.x - 2.0;
+    item.label_y = local.y - 2.0;
+    canvas.mark_saved();
+    assert!(canvas.hit_resize_handle(handle).is_some());
+    assert!(matches!(
+        canvas.scene.hit_top(handle),
+        Some(HitTarget::Label {
+            index: 0,
+            is_val: false
+        })
+    ));
+    let original = canvas.to_circ1();
+    let body = canvas.scene.items()[0].body_rect();
+    assert!(canvas.begin_label_move(handle));
+    let end = item_of(&canvas, Point::new(handle.x + 30.0, handle.y + 20.0));
+    canvas.mouse_move(end.x, end.y, BUTTON_LEFT, 0);
+    assert!(canvas.mouse_release(BUTTON_LEFT, end.x, end.y, 0).history);
+    assert_eq!(canvas.scene.items()[0].body_rect(), body);
+    assert_ne!(
+        canvas.scene.items()[0].label_pos(),
+        (local.x - 2.0, local.y - 2.0)
+    );
+    canvas.undo();
+    assert_eq!(canvas.to_circ1(), original);
+}
+
+#[test]
+fn tunnel_name_does_not_create_a_separate_value_label() {
+    let mut item = Item::new("Tunnel-1", 0.0, 0.0, Part::Tunnel(Default::default()));
+    item.show_val = true;
+    item.show_prop = "Name".into();
+    item.val_x = 200.0;
+    item.val_y = 200.0;
+    assert!(item.val_label_text().is_empty());
+    assert_eq!(item.hit_label(Point::new(202.0, 202.0)), None);
 }
 
 #[test]
@@ -3840,6 +3996,418 @@ fn center_select_overflowing_import_pin_invert_and_label_pos_mark_dirty() {
 }
 
 #[test]
+fn failed_or_empty_import_preserves_redo_and_selection() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("Resistor", Point::zero());
+    canvas.add_component_at("Battery", Point::new(80.0, 0.0));
+    canvas.undo();
+    canvas.scene.select_only(0);
+    let before = canvas.to_circ1();
+    assert!(canvas.can_redo());
+
+    for source in ["not a circuit", "<circuit version=\"1.0.0\">\n</circuit>"] {
+        assert!(canvas.try_import_circ1(source).is_err());
+        assert_eq!(canvas.to_circ1(), before);
+        assert!(canvas.scene.items()[0].selected);
+        assert!(canvas.can_redo());
+    }
+
+    canvas.redo();
+    assert_eq!(canvas.scene.items().len(), 2);
+}
+
+#[test]
+fn clipboard_transfer_preserves_wires_resources_and_history() {
+    let origin_path = std::env::temp_dir()
+        .join("cs-clipboard-source")
+        .join("source.circ1");
+    let target_path = std::env::temp_dir()
+        .join("cs-clipboard-target")
+        .join("target.circ1");
+    let source = r#"<circuit version="1.0.0">
+<item itemtype="Resistor" CircId="Resistor-1" Pos="0,0" />
+<item itemtype="Resistor" CircId="Resistor-2" Pos="80,0" />
+<item itemtype="QemuDevice" CircId="ESP32-1" Device="ESP32" Program="firmware.bin" Pos="160,0" />
+<item itemtype="Connector" CircId="Connector-1" startpinid="Resistor-1-rPin" endpinid="Resistor-2-lPin" pointList="8,0,72,0" />
+</circuit>"#;
+    let mut from = Canvas::empty();
+    from.load_circ1(source, Some(origin_path.to_str().unwrap().into()))
+        .unwrap();
+    for item in from.scene.items_mut() {
+        item.selected = true;
+    }
+    from.scene.wires_mut()[0].selected = true;
+    let (payload, center) = from.selection_for_clipboard().unwrap().unwrap();
+
+    let mut to = Canvas::empty();
+    to.load_circ1(
+        "<circuit version=\"1.0.0\"></circuit>",
+        Some(target_path.to_str().unwrap().into()),
+    )
+    .unwrap();
+    to.add_component_at("Resistor", Point::zero());
+    to.add_component_at("Battery", Point::new(80.0, 0.0));
+    to.undo();
+    let before = to.to_circ1();
+    assert!(
+        to.paste_from_clipboard(&payload, center, Point::new(320.0, 160.0))
+            .unwrap()
+            .history
+    );
+    assert_eq!(to.scene.items().len(), 4);
+    assert_eq!(to.scene.wires().len(), 1);
+    assert_ne!(to.scene.items()[1].id, to.scene.items()[0].id);
+    let wire = &to.scene.wires()[0];
+    assert!(to.scene.pin_scene(&wire.start_pin).is_some());
+    assert!(
+        to.scene
+            .pin_scene(wire.end_pin.as_deref().unwrap())
+            .is_some()
+    );
+    let qemu = to
+        .scene
+        .items()
+        .iter()
+        .find(|item| matches!(item.kind, Part::QemuDevice(_)))
+        .unwrap();
+    assert_eq!(
+        to.firmware_path_for(&qemu.id),
+        Some(origin_path.parent().unwrap().join("firmware.bin"))
+    );
+    assert_eq!(
+        to.scene.items()[1].position(),
+        Point::new(320.0, 160.0).sub(center)
+    );
+    let (copied_again, copied_center) = to.selection_for_clipboard().unwrap().unwrap();
+    let mut third = Canvas::empty();
+    third
+        .paste_from_clipboard(&copied_again, copied_center, Point::zero())
+        .unwrap();
+    let qemu = third
+        .scene
+        .items()
+        .iter()
+        .find(|item| matches!(item.kind, Part::QemuDevice(_)))
+        .unwrap();
+    assert_eq!(
+        third.firmware_path_for(&qemu.id),
+        Some(origin_path.parent().unwrap().join("firmware.bin"))
+    );
+    assert!(!to.can_redo());
+    to.undo();
+    assert_eq!(to.to_circ1(), before);
+    to.redo();
+    assert_eq!(to.scene.wires().len(), 1);
+}
+
+#[test]
+fn invalid_clipboard_preserves_document_selection_and_redo() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("Resistor", Point::zero());
+    canvas.add_component_at("Battery", Point::new(80.0, 0.0));
+    canvas.undo();
+    canvas.scene.select_only(0);
+    let before = canvas.to_circ1();
+    for source in [
+        "invalid",
+        "<circuit version=\"1.0.0\"></circuit>",
+        "<circuit version=\"1.0.0\"><item itemtype=\"Resistor\" CircId=\"R-1\" Resistance=\"1 kΩ\" Pos=\"0,0\" SourceDir=\"relative\" /></circuit>",
+    ] {
+        assert!(
+            canvas
+                .paste_from_clipboard(source, Point::zero(), Point::zero())
+                .is_err()
+        );
+        assert_eq!(canvas.to_circ1(), before);
+        assert!(canvas.scene.items()[0].selected);
+        assert!(canvas.can_redo());
+    }
+    canvas.power_on();
+    assert!(
+        canvas
+            .paste_from_clipboard(&before, Point::zero(), Point::zero())
+            .is_err()
+    );
+    canvas.power_off();
+    assert_eq!(canvas.to_circ1(), before);
+    assert!(canvas.can_redo());
+    canvas.scene.items_mut()[0].source_dir = Some("relative".into());
+    assert!(canvas.selection_for_clipboard().is_err());
+    assert!(canvas.scene.items()[0].selected);
+    assert!(canvas.can_redo());
+}
+
+#[test]
+fn transfer_validation_checks_scopes_after_all_wires() {
+    let source = r#"<circuit version="1.0.0">
+<item itemtype="Resistor" CircId="Resistor-1" Resistance="1 kΩ" Pos="0,0" />
+<item itemtype="Resistor" CircId="Resistor-2" Resistance="1 kΩ" Pos="80,0" />
+<item itemtype="Connector" CircId="Connector-1" startpinid="Resistor-1-rPin" endpinid="Resistor-2-lPin" pointList="8,0,72,0" />
+<item itemtype="Connector" CircId="Connector-2" startpinid="Resistor-1-lPin" endpinid="Resistor-2-rPin" pointList="-8,0,88,0" />
+<wirescope id="scope" name="scope" wires="Connector-2" timeDiv="1" timePos="0" />
+</circuit>"#;
+    super::files::validate_circuit_transfer(source).unwrap();
+    assert!(
+        super::files::validate_circuit_transfer(
+            &source.replace("wires=\"Connector-2\"", "wires=\"Connector-3\"")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn successful_import_is_one_undo_step_and_replaces_redo() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("Resistor", Point::zero());
+    canvas.add_component_at("Battery", Point::new(80.0, 0.0));
+    canvas.undo();
+    canvas.scene.select_only(0);
+    let before = canvas.to_circ1();
+    let incoming = "<circuit version=\"1.0.0\">\n<item itemtype=\"Resistor\" CircId=\"Resistor-1\" Pos=\"120,40\" />\n</circuit>";
+
+    assert!(canvas.import_circ1(incoming).items);
+    assert!(!canvas.can_redo());
+    assert_eq!(canvas.scene.items().len(), 2);
+    assert_ne!(canvas.scene.items()[0].id, canvas.scene.items()[1].id);
+    assert_eq!(canvas.scene.items()[1].position(), Point::new(120.0, 40.0));
+    canvas.undo();
+    assert_eq!(canvas.to_circ1(), before);
+    assert!(canvas.scene.items()[0].selected);
+    canvas.redo();
+    assert_eq!(canvas.scene.items().len(), 2);
+    assert!(canvas.scene.items()[1].selected);
+}
+
+#[test]
+fn import_file_preserves_resources_and_connections_across_history_and_reload() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("cs-import-{}-{unique}", std::process::id()));
+    let origin = root.join("source & devices");
+    let target = root.join("target");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let png = ImageBuf::filled(1, 1, [12, 34, 56, 255])
+        .unwrap()
+        .encode_png()
+        .unwrap();
+    fs::write(origin.join("pixel.png"), png).unwrap();
+    fs::write(origin.join("firmware.bin"), [1, 2, 3]).unwrap();
+    fs::write(target.join("firmware.bin"), [4, 5, 6]).unwrap();
+    fs::write(origin.join("disk.img"), [7, 8, 9]).unwrap();
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&38u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&88_200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&2u32.to_le_bytes());
+    wav.extend_from_slice(&i16::MAX.to_le_bytes());
+    fs::write(origin.join("sound.wav"), wav).unwrap();
+    let source = r#"<circuit version="1.0.0">
+<item itemtype="Resistor" CircId="Resistor-1" Resistance="1 kΩ" Pos="40,40" />
+<item itemtype="Resistor" CircId="Resistor-2" Resistance="1 kΩ" Pos="80,40" />
+<item itemtype="Connector" CircId="Connector-1" startpinid="Resistor-1-rPin" endpinid="Resistor-2-lPin" pointList="48,40,72,40" />
+<item itemtype="Image" CircId="Image-1" Image_File="pixel.png" Embeed_bck="false" Pos="0,0" />
+<item itemtype="QemuDevice" CircId="ESP32-1" Device="ESP32" Program="firmware.bin" Pos="160,0" />
+<item itemtype="SdCard" CircId="SdCard-1" File="disk.img" Pos="240,0" />
+<item itemtype="WaveGen" CircId="WaveGen-1" WaveType="Wav" Frequency="1 kHz" Amplitude="2.5 V" Offset="0 V" Duty="50 %" Phase="0 °" Steps="100" Bipolar="false" Floating="false" File="sound.wav" Pos="320,0" />
+<wirescope id="scope" name="scope" wires="Connector-1" timeDiv="1" timePos="0" />
+</circuit>"#;
+    let source_path = origin.join("source.circ1");
+    fs::write(&source_path, source).unwrap();
+    crate::circ1::parse_circ1(source).unwrap();
+    assert_eq!(
+        crate::circ1::load_circ1(source).unwrap().wire_scopes.len(),
+        1
+    );
+    assert_eq!(Scene::from_circ1(source).unwrap().wire_scopes.len(), 1);
+    let target_path = target.join("target.circ1");
+    let mut canvas = Canvas::empty();
+    canvas
+        .load_circ1(
+            "<circuit version=\"1.0.0\">\n<item itemtype=\"Resistor\" CircId=\"Resistor-1\" />\n</circuit>",
+            Some(target_path.to_str().unwrap().into()),
+        )
+        .unwrap();
+    canvas.scene.select_only(0);
+    let original = canvas.to_circ1();
+    canvas.import_circuit_path(&source_path).unwrap();
+    assert_eq!(canvas.scene.items().len(), 7);
+    assert_eq!(canvas.scene.items()[1].position(), Point::new(40.0, 40.0));
+    assert_eq!(canvas.scene.items()[2].position(), Point::new(80.0, 40.0));
+    assert_eq!(canvas.scene.wires().len(), 1);
+    let wire = &canvas.scene.wires()[0];
+    assert_ne!(wire.start_pin, "Resistor-1-rPin");
+    assert!(canvas.scene.pin_scene(&wire.start_pin).is_some());
+    assert!(
+        canvas
+            .scene
+            .pin_scene(wire.end_pin.as_deref().unwrap())
+            .is_some()
+    );
+    assert_eq!(canvas.scene.wire_scopes[0].wire_ids, vec![wire.id.clone()]);
+    let qemu_id = canvas
+        .scene
+        .items()
+        .iter()
+        .find(|it| matches!(it.kind, Part::QemuDevice(_)))
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        canvas.firmware_path_for(&qemu_id),
+        Some(origin.join("firmware.bin"))
+    );
+    let circuit = canvas.scene.to_circuit();
+    let sd_path = circuit
+        .components()
+        .iter()
+        .find_map(|comp| match &comp.kind {
+            crate::elements::Kind::SdCard { file, .. } => Some(file),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(Path::new(sd_path), origin.join("disk.img"));
+    let wave = canvas
+        .scene
+        .items()
+        .iter()
+        .find_map(|it| match &it.kind {
+            Part::WaveGen(wave) => wave.wav_data.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(wave[0] > 0.99);
+    let image = canvas
+        .scene
+        .items()
+        .iter()
+        .find_map(|it| match &it.kind {
+            Part::Shape(shape) => shape.image_pixmap.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(image.pixel(0, 0), Some([12, 34, 56, 255]));
+    let saved = canvas.to_circ1();
+    assert!(saved.contains("source &amp; devices"));
+    canvas.undo();
+    assert_eq!(canvas.to_circ1(), original);
+    assert!(canvas.scene.items()[0].selected);
+    canvas.redo();
+    assert_eq!(
+        canvas.firmware_path_for(&qemu_id),
+        Some(origin.join("firmware.bin"))
+    );
+    let mut reloaded = Canvas::empty();
+    reloaded
+        .load_circ1(&saved, Some(target_path.to_str().unwrap().into()))
+        .unwrap();
+    assert_eq!(
+        reloaded.firmware_path_for(&qemu_id),
+        Some(origin.join("firmware.bin"))
+    );
+    let circuit = crate::Circuit::from_circ1_with(
+        &saved,
+        &crate::subcircuit::SubcSearch::from_circuit_path(target_path.to_str()),
+    )
+    .unwrap();
+    let sd_path = circuit
+        .components()
+        .iter()
+        .find_map(|comp| match &comp.kind {
+            crate::elements::Kind::SdCard { file, .. } => Some(file),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(Path::new(sd_path), origin.join("disk.img"));
+    let wave = circuit
+        .components()
+        .iter()
+        .find_map(|comp| match &comp.kind {
+            crate::elements::Kind::WaveGen { wav_data, .. } => wav_data.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(wave[0] > 0.99);
+    let image = reloaded
+        .scene
+        .items()
+        .iter()
+        .find_map(|it| match &it.kind {
+            Part::Shape(shape) => shape.image_pixmap.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(image.pixel(0, 0), Some([12, 34, 56, 255]));
+
+    fs::remove_file(source_path).unwrap();
+    fs::remove_file(origin.join("pixel.png")).unwrap();
+    fs::remove_file(origin.join("firmware.bin")).unwrap();
+    fs::remove_file(origin.join("disk.img")).unwrap();
+    fs::remove_file(origin.join("sound.wav")).unwrap();
+    fs::remove_file(target.join("firmware.bin")).unwrap();
+    fs::remove_dir(origin).unwrap();
+    fs::remove_dir(target).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn import_file_errors_and_running_simulation_leave_document_and_redo_intact() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("cs-import-errors-{}-{unique}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("input.circ1");
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("Resistor", Point::zero());
+    canvas.add_component_at("Battery", Point::new(80.0, 0.0));
+    canvas.undo();
+    canvas.scene.select_only(0);
+    let before = canvas.to_circ1();
+    let invalid = [
+        "not a circuit",
+        "<circuit version=\"1.0.0\">\n<item itemtype=\"Resistor\" CircId=\"R-1\" Resistance=\"1 kΩ\" />",
+        "<circuit version=\"1.0.0\">\n</circuit>",
+        "<circuit version=\"1.0.0\">\n<item itemtype=\"UnknownWidget\" CircId=\"A-1\" />\n</circuit>",
+        "<circuit version=\"1.0.0\">\n<item CircId=\"R-1\" itemtype=\"Resistor\" Resistance=\"1 kΩ\" />\n</circuit>",
+        "<circuit version=\"1.0.0\">\n<item itemtype=\"Resistor\" CircId=\"R-1\" Resistance=\"1 kΩ\" />\n<item itemtype=\"Connector\" CircId=\"C-1\" startpinid=\"R-1-lPin\" endpinid=\"Missing-1-pin\" />\n</circuit>",
+    ];
+    for source in invalid {
+        fs::write(&path, source).unwrap();
+        assert!(canvas.import_circuit_path(&path).is_err());
+        assert_eq!(canvas.to_circ1(), before);
+        assert!(canvas.scene.items()[0].selected);
+        assert!(canvas.can_redo());
+    }
+    fs::write(&path, before.as_bytes()).unwrap();
+    canvas.power_on();
+    assert!(canvas.import_circuit_path(&path).is_err());
+    canvas.power_off();
+    assert_eq!(canvas.to_circ1(), before);
+    assert!(canvas.can_redo());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn meter_reading_change_on_non_third_tick_marks_dirty() {
     let mut c = Canvas::empty();
     let v_id = c.scene.add_fixed_volt(0.0, 0.0, 0.0);
@@ -5222,7 +5790,7 @@ fn property_edit_reports_errors_and_preserves_undo() {
     ));
     assert!(matches!(
         canvas.try_set_prop_text_for("Resistor-1", "exposed:R:Value".into(), "1".into()),
-        Err(PropertyEditError::UnsupportedExposedProperty(_))
+        Err(PropertyEditError::InvalidExposedProperty(_))
     ));
     assert!(matches!(
         canvas.try_set_prop_text_for("missing", "Resistance".into(), "1 kΩ".into()),

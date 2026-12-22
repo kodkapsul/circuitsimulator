@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::canvas::drag::Drag;
 use crate::canvas::events::{Change, CursorKind};
 use crate::canvas::scene::{Item, Part};
-use crate::canvas::{Canvas, LinkMode, Rect};
+use crate::canvas::{Canvas, LinkMode, PropRow, Rect};
 use crate::components::{ComponentChange, PropError, ShapeKind};
 use crate::{settings, subcircuit, units};
 
@@ -16,6 +16,7 @@ pub enum PropertyEditError {
     MissingItem(String),
     InvalidExposedProperty(String),
     UnsupportedExposedProperty(String),
+    UnsupportedExposedValue(String),
     InvalidValue(PropError),
 }
 
@@ -32,6 +33,10 @@ impl Display for PropertyEditError {
                     "validated editing of exposed property '{name}' is not supported"
                 )
             }
+            Self::UnsupportedExposedValue(name) => write!(
+                f,
+                "exposed property '{name}' cannot contain <, double quotes or line breaks"
+            ),
             Self::InvalidValue(error) => error.fmt(f),
         }
     }
@@ -82,6 +87,21 @@ fn item_monitor_names(it: &Item) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+fn validate_property_text(row: &PropRow, name: &str, text: &str) -> Result<(), PropertyEditError> {
+    let invalid = match row.kind {
+        "double" => units::try_parse_si(text, row.unit).is_none(),
+        "int" | "uint" => text.trim().parse::<i64>().is_err(),
+        _ => false,
+    };
+    if invalid {
+        return Err(PropertyEditError::InvalidValue(PropError::Invalid {
+            id: name.to_string(),
+            value: text.to_string(),
+        }));
+    }
+    Ok(())
 }
 
 impl Canvas {
@@ -249,7 +269,6 @@ impl Canvas {
     }
 
     /// Apply a component property with explicit validation errors.
-    /// Validated editing of subcircuit-exposed properties is not supported yet.
     pub fn try_set_prop_text_for(
         &mut self,
         uid: &str,
@@ -270,32 +289,35 @@ impl Canvas {
             .scene
             .item_by_id(uid)
             .ok_or_else(|| PropertyEditError::MissingItem(uid.to_string()))?;
-        if validate_numeric {
-            if let Some(row) = item.prop_rows().into_iter().find(|row| {
-                row.name
-                    .replace('_', "")
-                    .eq_ignore_ascii_case(&name.replace('_', ""))
-            }) {
-                let invalid = match row.kind {
-                    "double" => units::try_parse_si(&text, row.unit).is_none(),
-                    "int" | "uint" => text.trim().parse::<i64>().is_err(),
-                    _ => false,
-                };
-                if invalid {
-                    return Err(PropertyEditError::InvalidValue(PropError::Invalid {
-                        id: name,
-                        value: text,
-                    }));
-                }
-            }
-        }
         if let Some(rest) = name.strip_prefix("exposed:") {
-            if validate_numeric {
-                return Err(PropertyEditError::UnsupportedExposedProperty(name));
-            }
             let (inner_id, prop_name) = rest
                 .split_once(':')
                 .ok_or_else(|| PropertyEditError::InvalidExposedProperty(name.clone()))?;
+            if validate_numeric {
+                let Part::Subcircuit(subc) = &item.kind else {
+                    return Err(PropertyEditError::InvalidExposedProperty(name));
+                };
+                let mut exposed = subcircuit::exposed_items(&subc.nested_src)
+                    .into_iter()
+                    .find(|exposed| exposed.circ_id == inner_id)
+                    .ok_or_else(|| PropertyEditError::InvalidExposedProperty(name.clone()))?;
+                let row = exposed
+                    .part
+                    .prop_groups()
+                    .into_iter()
+                    .flat_map(|group| group.rows)
+                    .find(|row| row.name == prop_name && row.visible && row.enabled)
+                    .filter(|_| exposed.part.is_prop_persisted_or_updating(prop_name))
+                    .ok_or_else(|| PropertyEditError::InvalidExposedProperty(name.clone()))?;
+                validate_property_text(&row, prop_name, &text)?;
+                if text.contains(['<', '"', '\r', '\n']) {
+                    return Err(PropertyEditError::UnsupportedExposedValue(name));
+                }
+                exposed
+                    .part
+                    .set_prop_text(prop_name, &text)
+                    .map_err(PropertyEditError::InvalidValue)?;
+            }
             let update = self
                 .scene
                 .item_by_id(uid)
@@ -325,6 +347,15 @@ impl Canvas {
             let mut c = self.finish_component_change(ComponentChange::structural(uid));
             c.props = true;
             return Ok(c);
+        }
+        if validate_numeric {
+            if let Some(row) = item.prop_rows().into_iter().find(|row| {
+                row.name
+                    .replace('_', "")
+                    .eq_ignore_ascii_case(&name.replace('_', ""))
+            }) {
+                validate_property_text(&row, &name, &text)?;
+            }
         }
         let circuit_dir = self
             .file_path

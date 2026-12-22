@@ -1,0 +1,60 @@
+<circuit version="1.0.0" rev="0" stepSize="1000000" stepsPS="1000000" NLsteps="100000" reaStep="1000000" animate="1" anicurr="0" ansi="0" width="3200" height="2400" >
+<item itemtype="FixedVolt" CircId="Fixed Voltage-3" Voltage="5 V" Small="true" Pos="-588,-60" rotation="-180" hflip="-1" label="Button" ShowId="true" idLabPos="-55.4674,4.92715" labelrot="180" valLabPos="-16,8" />
+<item itemtype="Probe" CircId="Probe-6" Threshold="2.5 V" Small="true" ShowVolt="false" PauseAtChange="false" Pos="-588,-60" rotation="-225" label="Button Out" ShowId="true" idLabPos="15,45.972745477308074" labelrot="225" valLabPos="-1.71335,17.3666" valLabRot="225" />
+<item itemtype="SerialTerm" CircId="SerialTerm-11" Baud="115200" DataBits="8" StopBits="1" Pos="-388,-44" idLabPos="-20,-32" valLabPos="-16,20" />
+<item itemtype="Pcd8544" CircId="Pcd8544-19" Contrast="50" Bias="4" Pos="-260,-76" idLabPos="-32,-66" valLabPos="-16,20" />
+<item itemtype="LogicAnalyzer" CircId="LAnalizer-31" Basic_X="300" Basic_Y="135" BufferSize="200000" connectGnd="true" InputImped="10 MΩ" TestTime="0 s" DoTest="false" AutoExport="false" TimeStep="1000" Tunnel1="" Tunnel2="" Tunnel3="" Tunnel4="" Tunnel5="" Tunnel6="" Tunnel7="" Tunnel8="" Pos="-508,68" idLabPos="-90,-100" valLabPos="-16,20" />
+<item itemtype="Subcircuit" CircId="devkitC-46" LogicSymbol="false" Package="devkitC_v4" ExposedProps="Esp32-2;Program=devkitc_test/build/esp32.esp32.esp32doit-devkit-v1/devkitc_test.ino.merged.bin" Device="devkitC" Program="devkitc_test/build/esp32.esp32.esp32doit-devkit-v1/devkitc_test.ino.merged.bin" Pos="-556,-196" idLabPos="0,-20" valLabPos="-16,20" />
+<item itemtype="Probe" CircId="Probe-60" Threshold="2.5 V" Small="false" ShowVolt="false" PauseAtChange="false" Pos="-588,-108" rotation="-135" label="Blink" ShowId="true" idLabPos="23.7627,-16.4081" labelrot="135" valLabPos="16,0" valLabRot="135" />
+<item itemtype="Tunnel" CircId="Tunnel-62" Name="PWM" IsBus="false" Pos="-460,-92" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-64" Name="TX" IsBus="false" Pos="-460,-148" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-66" Name="SDA" IsBus="false" Pos="-460,-132" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-68" Name="SCL" IsBus="false" Pos="-460,-156" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-70" Name="DI" IsBus="false" Pos="-460,-164" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-72" Name="SDA" IsBus="false" Pos="-324,-160" rotation="90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-73" Name="SCL" IsBus="false" Pos="-316,-160" rotation="90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-74" Name="RX" IsBus="false" Pos="-420,-52" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-75" Name="RX" IsBus="false" Pos="-460,-140" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-76" Name="TX" IsBus="false" Pos="-420,-36" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-77" Name="CK" IsBus="false" Pos="-228,-32" rotation="-90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-78" Name="DI" IsBus="false" Pos="-244,-32" rotation="-90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-79" Name="DC" IsBus="false" Pos="-260,-32" rotation="-90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-80" Name="CS" IsBus="false" Pos="-276,-32" rotation="-90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-81" Name="RS" IsBus="false" Pos="-292,-32" rotation="-90" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-82" Name="CS" IsBus="false" Pos="-460,-100" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-83" Name="CK" IsBus="false" Pos="-460,-108" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-84" Name="RS" IsBus="false" Pos="-460,-116" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-85" Name="DC" IsBus="false" Pos="-460,-84" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Tunnel" CircId="Tunnel-86" Name="PWM" IsBus="false" Pos="-396,-76" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Led" CircId="Led-87" Color="Yellow" Grounded="true" Threshold="2.4 V" MaxCurrent="30 mA" Resistance="10 Ω" Pos="-372,-76" idLabPos="-16,-24" valLabPos="-16,20" />
+<item itemtype="Aip31068" CircId="AIP31068-1" Rows="2" Cols="16" Control_Code="62" Frequency="100 _kHz" Pos="-340,-184" ShowId="true" />
+<item itemtype="Node" CircId="Node-1" Pos="-324,-168" />
+<item itemtype="Node" CircId="Node-2" Pos="-316,-164" />
+<item itemtype="Connector" CircId="Connector-215" startpinid="devkitC-46-G27" endpinid="Probe-60-inpin" pointList="-556,-92,-572,-92" />
+<item itemtype="Connector" CircId="Connector-223" startpinid="devkitC-46-G17" endpinid="Tunnel-62-pin" pointList="-468,-92,-460,-92" />
+<item itemtype="Connector" CircId="Connector-239" startpinid="devkitC-46-G23" endpinid="Tunnel-70-pin" pointList="-468,-164,-460,-164" />
+<item itemtype="Connector" CircId="Connector-240" startpinid="Tunnel-66-pin" endpinid="devkitC-46-G21" pointList="-460,-132,-468,-132" />
+<item itemtype="Connector" CircId="Connector-241" startpinid="devkitC-46-G22" endpinid="Tunnel-68-pin" pointList="-468,-156,-460,-156" />
+<item itemtype="Connector" CircId="Connector-242" startpinid="Tunnel-72-pin" endpinid="Node-1-0" pointList="-324,-160,-324,-168" />
+<item itemtype="Connector" CircId="Connector-243" startpinid="Tunnel-73-pin" endpinid="Node-2-0" pointList="-316,-160,-316,-164" />
+<item itemtype="Connector" CircId="Connector-244" startpinid="Tunnel-64-pin" endpinid="devkitC-46-TX" pointList="-460,-148,-468,-148" />
+<item itemtype="Connector" CircId="Connector-245" startpinid="Tunnel-75-pin" endpinid="devkitC-46-RX" pointList="-460,-140,-468,-140" />
+<item itemtype="Connector" CircId="Connector-246" startpinid="Tunnel-76-pin" endpinid="SerialTerm-11-pin1" pointList="-420,-36,-412,-36" />
+<item itemtype="Connector" CircId="Connector-247" startpinid="Tunnel-74-pin" endpinid="SerialTerm-11-pin0" pointList="-420,-52,-412,-52" />
+<item itemtype="Connector" CircId="Connector-248" startpinid="Tunnel-77-pin" endpinid="Pcd8544-19-PinScl" pointList="-228,-32,-228,-36" />
+<item itemtype="Connector" CircId="Connector-249" startpinid="Tunnel-78-pin" endpinid="Pcd8544-19-PinSi" pointList="-244,-32,-244,-36" />
+<item itemtype="Connector" CircId="Connector-250" startpinid="Tunnel-81-pin" endpinid="Pcd8544-19-PinRst" pointList="-292,-32,-292,-36" />
+<item itemtype="Connector" CircId="Connector-251" startpinid="Tunnel-79-pin" endpinid="Pcd8544-19-PinDc" pointList="-260,-32,-260,-36" />
+<item itemtype="Connector" CircId="Connector-252" startpinid="Tunnel-80-pin" endpinid="Pcd8544-19-PinCs" pointList="-276,-32,-276,-36" />
+<item itemtype="Connector" CircId="Connector-255" startpinid="Tunnel-82-pin" endpinid="devkitC-46-G05" pointList="-460,-100,-468,-100" />
+<item itemtype="Connector" CircId="Connector-256" startpinid="Tunnel-83-pin" endpinid="devkitC-46-G18" pointList="-460,-108,-468,-108" />
+<item itemtype="Connector" CircId="Connector-257" startpinid="Tunnel-84-pin" endpinid="devkitC-46-G19" pointList="-460,-116,-468,-116" />
+<item itemtype="Connector" CircId="Connector-258" startpinid="Tunnel-85-pin" endpinid="devkitC-46-G16" pointList="-460,-84,-468,-84" />
+<item itemtype="Connector" CircId="Connector-259" startpinid="Fixed Voltage-3-outnod" endpinid="devkitC-46-G13" pointList="-572,-60,-556,-60" />
+<item itemtype="Connector" CircId="Connector-260" startpinid="Probe-6-inpin" endpinid="devkitC-46-G12" pointList="-572,-76,-556,-76" />
+<item itemtype="Connector" CircId="Connector-261" startpinid="Led-87-lPin" endpinid="Tunnel-86-pin" pointList="-388,-76,-396,-76" />
+<item itemtype="Connector" CircId="Connector-262" startpinid="AIP31068-1-PinSDA" endpinid="Node-1-1" pointList="-324,-176,-324,-168" />
+<item itemtype="Connector" CircId="Connector-263" startpinid="Node-1-2" endpinid="Aip31068_i2c-13PinSDA" pointList="-324,-168,-324,-168" />
+<item itemtype="Connector" CircId="Connector-264" startpinid="AIP31068-1-PinSCL" endpinid="Node-2-1" pointList="-316,-176,-316,-164" />
+<item itemtype="Connector" CircId="Connector-265" startpinid="Node-2-2" endpinid="Aip31068_i2c-13PinSCL" pointList="-316,-164,-316,-168" />
+</circuit>

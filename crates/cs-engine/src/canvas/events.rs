@@ -285,6 +285,81 @@ impl Canvas {
         true
     }
 
+    /// Begin dragging the label under the original press without moving its component.
+    pub fn begin_label_move(&mut self, scene: Point) -> bool {
+        if self.sim_running
+            || self.board_layout.is_some()
+            || self.link_mode.is_some()
+            || self.scene.drawing()
+            || !matches!(self.drag, Drag::None)
+        {
+            return false;
+        }
+        let Some(HitTarget::Label { index, is_val }) = self.scene.hit_top(scene) else {
+            return false;
+        };
+        self.last_item = self.viewport.map_from_circuit(scene);
+        self.last_scene = scene;
+        self.cursor_moved = true;
+        self.last_click_interacted = false;
+        self.start_label_drag(index, is_val, scene);
+        true
+    }
+
+    fn start_label_drag(&mut self, index: usize, is_val: bool, scene: Point) -> Change {
+        let item = &self.scene.items()[index];
+        let (lx, ly) = if is_val {
+            item.val_pos()
+        } else {
+            item.label_pos()
+        };
+        let start_pos = Point::new(lx, ly);
+        let start_custom = if is_val {
+            item.custom_val_pos
+        } else {
+            item.custom_label_pos
+        };
+        let axes = item.label_detent_axes(is_val);
+        let init_x = [
+            (LabelAxisX::Center, axes.x_center),
+            (LabelAxisX::LeftMargin, axes.x_left_margin),
+            (LabelAxisX::RightMargin, axes.x_right_margin),
+        ]
+        .into_iter()
+        .find(|(_, v)| (start_pos.x - *v).abs() <= 1.0)
+        .map(|(k, _)| k);
+        let init_y = [
+            (LabelAxisY::Center, axes.y_center),
+            (LabelAxisY::TopMargin, axes.y_top_margin),
+            (LabelAxisY::BottomMargin, axes.y_bottom_margin),
+        ]
+        .into_iter()
+        .find(|(_, v)| (start_pos.y - *v).abs() <= 1.0)
+        .map(|(k, _)| k);
+        self.pending = Some(self.snapshot());
+        self.drag = Drag::MoveLabel {
+            index,
+            is_val,
+            origin: scene,
+            start_pos,
+            start_custom,
+            last_scene: scene,
+            x_detent: AxisDetentState {
+                locked: init_x,
+                suppressed: None,
+                last_raw: Some(start_pos.x),
+            },
+            y_detent: AxisDetentState {
+                locked: init_y,
+                suppressed: None,
+                last_raw: Some(start_pos.y),
+            },
+        };
+        let mut change = self.set_cursor(CursorKind::ClosedHand);
+        change.items = true;
+        change
+    }
+
     /// Select and drag the part under the cursor. Used for the body and for a
     /// pin stem that is not starting a new wire.
     fn begin_item_press(&mut self, idx: usize, scene: Point, shift: bool, on_body: bool) -> Change {
@@ -635,56 +710,7 @@ impl Canvas {
                 return self.begin_item_press(index, scene, shift, true);
             }
             Some(HitTarget::Label { index, is_val }) => {
-                let item = &self.scene.items()[index];
-                let (lx, ly) = if is_val {
-                    item.val_pos()
-                } else {
-                    item.label_pos()
-                };
-                let start_pos = Point::new(lx, ly);
-                let start_custom = if is_val {
-                    item.custom_val_pos
-                } else {
-                    item.custom_label_pos
-                };
-                let axes = item.label_detent_axes(is_val);
-                let init_x = [
-                    (LabelAxisX::Center, axes.x_center),
-                    (LabelAxisX::LeftMargin, axes.x_left_margin),
-                    (LabelAxisX::RightMargin, axes.x_right_margin),
-                ]
-                .into_iter()
-                .find(|(_, v)| (start_pos.x - *v).abs() <= 1.0)
-                .map(|(k, _)| k);
-                let init_y = [
-                    (LabelAxisY::Center, axes.y_center),
-                    (LabelAxisY::TopMargin, axes.y_top_margin),
-                    (LabelAxisY::BottomMargin, axes.y_bottom_margin),
-                ]
-                .into_iter()
-                .find(|(_, v)| (start_pos.y - *v).abs() <= 1.0)
-                .map(|(k, _)| k);
-                self.pending = Some(self.snapshot());
-                self.drag = Drag::MoveLabel {
-                    index,
-                    is_val,
-                    origin: scene,
-                    start_pos,
-                    start_custom,
-                    last_scene: scene,
-                    x_detent: AxisDetentState {
-                        locked: init_x,
-                        suppressed: None,
-                        last_raw: Some(start_pos.x),
-                    },
-                    y_detent: AxisDetentState {
-                        locked: init_y,
-                        suppressed: None,
-                        last_raw: Some(start_pos.y),
-                    },
-                };
-                c.merge(self.set_cursor(CursorKind::ClosedHand));
-                c.items = true;
+                c.merge(self.start_label_drag(index, is_val, scene));
             }
             Some(HitTarget::Wire { index, at }) => {
                 if alt {

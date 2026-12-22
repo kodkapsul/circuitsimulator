@@ -20,6 +20,7 @@ use crate::elements::pins::{
 };
 use crate::instruments;
 use crate::logging;
+use crate::mcu::McuSnap;
 use crate::overload::{self, ItemOverloadState};
 use crate::package;
 use crate::subcircuit;
@@ -942,6 +943,18 @@ impl Canvas {
         } else {
             self.scene.mcu_snap()
         }
+    }
+
+    /// Read one device without changing the shared monitor or its poke target.
+    pub fn mcu_snap_for(&self, uid: &str) -> Option<McuSnap> {
+        let id = self.resolve_sim_mcu_id(uid);
+        let mut snapshot = if let Some(circuit) = &self.running {
+            circuit.mcu_snap_for(&id)
+        } else {
+            self.scene.mcu_snap_for(&id)
+        }?;
+        snapshot.id = uid.to_owned();
+        Some(snapshot)
     }
 
     pub(crate) fn publish_mcu_snap(&self) {

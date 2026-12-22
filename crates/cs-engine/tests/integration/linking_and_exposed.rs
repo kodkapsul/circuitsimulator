@@ -712,7 +712,9 @@ fn exposed_props_save_reload_modified_undo_redo_and_copy_paste() {
     assert!((parent.pin_voltage(&format!("{subc_id}-out")).unwrap() - 5.0).abs() < 1e-3);
 
     // First edit: 1k -> 3k => 2.5V, canvas becomes modified.
-    parent.set_prop_text_for(&subc_id, "exposed:Rtop-1:Resistance".into(), "3 k".into());
+    parent
+        .try_set_prop_text_for(&subc_id, "exposed:Rtop-1:Resistance".into(), "3 k".into())
+        .unwrap();
     assert!(
         parent.is_modified(),
         "editing exposed prop must mark circuit modified"
@@ -720,7 +722,9 @@ fn exposed_props_save_reload_modified_undo_redo_and_copy_paste() {
     assert!((parent.pin_voltage(&format!("{subc_id}-out")).unwrap() - 2.5).abs() < 1e-3);
 
     // Second edit: 3k -> 9k => 1.0V.
-    parent.set_prop_text_for(&subc_id, "exposed:Rtop-1:Resistance".into(), "9 k".into());
+    parent
+        .try_set_prop_text_for(&subc_id, "exposed:Rtop-1:Resistance".into(), "9 k".into())
+        .unwrap();
     assert!((parent.pin_voltage(&format!("{subc_id}-out")).unwrap() - 1.0).abs() < 1e-3);
 
     // Undo once: restores 3k (2.5V), NOT the disk default (5.0V).
@@ -732,6 +736,23 @@ fn exposed_props_save_reload_modified_undo_redo_and_copy_paste() {
     parent.undo();
     assert!((parent.pin_voltage(&format!("{subc_id}-out")).unwrap() - 5.0).abs() < 1e-3);
     assert!(!parent.is_modified());
+    let unchanged = parent.to_circ1();
+    assert!(
+        parent
+            .try_set_prop_text_for(
+                &subc_id,
+                "exposed:Rtop-1:Resistance".into(),
+                "not a value".into()
+            )
+            .is_err()
+    );
+    assert!(
+        parent
+            .try_set_prop_text_for(&subc_id, "exposed:Rbot-1:Resistance".into(), "2 k".into())
+            .is_err()
+    );
+    assert_eq!(parent.to_circ1(), unchanged);
+    assert!(parent.can_redo());
 
     // Redo twice: restores 3k then 9k!
     parent.redo();
@@ -863,10 +884,31 @@ fn exposed_circ1_canonical_props_apply_to_simulation_and_persist() {
     assert!(parent.pin_voltage(&format!("{subc_id}-y")).unwrap() > 4.0);
     assert!(parent.pin_voltage(&format!("{subc_id}-p2")).unwrap() < 0.5);
 
+    let unchanged = parent.to_circ1();
+    assert!(
+        parent
+            .try_set_prop_text_for(&subc_id, "exposed:Push-1:Key".into(), "A\"B".into())
+            .is_err()
+    );
+    assert_eq!(parent.to_circ1(), unchanged);
+    parent
+        .try_set_prop_text_for(&subc_id, "exposed:Push-1:Key".into(), "A&B".into())
+        .unwrap();
+
     // Edit canonical .circ1 props that legacy parse_sim1 previously ignored!
-    parent.set_prop_bool_for(&subc_id, "exposed:AndGate-1:InvertOutputs".into(), true);
-    parent.set_prop_bool_for(&subc_id, "exposed:Push-1:NormClose".into(), true);
-    parent.set_prop_text_for(&subc_id, "exposed:Clock-1:Frequency".into(), "5 kHz".into());
+    parent
+        .try_set_prop_text_for(
+            &subc_id,
+            "exposed:AndGate-1:InvertOutputs".into(),
+            "true".into(),
+        )
+        .unwrap();
+    parent
+        .try_set_prop_text_for(&subc_id, "exposed:Push-1:NormClose".into(), "true".into())
+        .unwrap();
+    parent
+        .try_set_prop_text_for(&subc_id, "exposed:Clock-1:Frequency".into(), "5 kHz".into())
+        .unwrap();
 
     // After edits: NAND(1, 1) = 0V; Push NormClose => p2 = 5V; Clock freq_khz = 5.0!
     assert!(
@@ -890,6 +932,14 @@ fn exposed_circ1_canonical_props_apply_to_simulation_and_persist() {
     reloaded
         .load_circ1(&saved, Some(parent_path.to_string_lossy().into_owned()))
         .unwrap();
+    let Part::Subcircuit(subc) = &reloaded.scene().item_by_id(&subc_id).unwrap().kind else {
+        panic!("expected subcircuit");
+    };
+    let push = subcircuit::exposed_items(&subc.nested_src)
+        .into_iter()
+        .find(|item| item.circ_id == "Push-1")
+        .unwrap();
+    assert_eq!(push.part.get_prop_text("Key").as_deref(), Some("A&B"));
     reloaded.power_on();
     assert!(reloaded.pin_voltage(&format!("{subc_id}-y")).unwrap() < 0.5);
     assert!(reloaded.pin_voltage(&format!("{subc_id}-p2")).unwrap() > 4.5);

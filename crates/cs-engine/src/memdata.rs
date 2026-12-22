@@ -1,5 +1,7 @@
 //! C++ `MemData` load/save of byte memories (EEPROM, RAM, ROM).
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 
 pub const MEMORY_ROW_BYTES: usize = 16;
@@ -62,16 +64,40 @@ pub fn load_bytes(path: &Path, dest: &mut [u8]) -> Result<(), String> {
 
 /// Save as `.data` (comma-separated decimals, 16 per line) or raw binary.
 pub fn save_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    save_bytes_with(path, data, false)
+}
+
+/// Save memory to a new file without overwriting an existing file.
+pub fn save_bytes_new(path: &Path, data: &[u8]) -> Result<(), String> {
+    save_bytes_with(path, data, true)
+}
+
+fn save_bytes_with(path: &Path, data: &[u8], create_new: bool) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "data" {
-        save_dat(path, data)
+    let output;
+    let bytes = if ext == "data" {
+        output = format_dat(data);
+        output.as_bytes()
     } else {
-        std::fs::write(path, data).map_err(|e| format!("Cannot write file {}: {e}", path.display()))
-    }
+        data
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(!create_new)
+        .truncate(!create_new)
+        .create_new(create_new)
+        .open(path)
+        .map_err(|e| format!("Cannot create file {}: {e}", path.display()))?;
+    file.write_all(bytes).map_err(|e| {
+        format!(
+            "Cannot write file {} (may be incomplete): {e}",
+            path.display()
+        )
+    })
 }
 
 fn load_dat(path: &Path, dest: &mut [u8]) -> Result<(), String> {
@@ -130,7 +156,7 @@ fn load_bin(path: &Path, dest: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn save_dat(path: &Path, data: &[u8]) -> Result<(), String> {
+fn format_dat(data: &[u8]) -> String {
     let mut output = String::new();
     for (i, val) in data.iter().enumerate() {
         output.push_str(&format!("{val:4}"));
@@ -140,7 +166,7 @@ fn save_dat(path: &Path, data: &[u8]) -> Result<(), String> {
             output.push(',');
         }
     }
-    std::fs::write(path, output).map_err(|e| format!("Cannot write file {}: {e}", path.display()))
+    output
 }
 
 #[cfg(test)]

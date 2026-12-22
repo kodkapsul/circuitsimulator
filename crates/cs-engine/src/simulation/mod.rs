@@ -23,6 +23,7 @@ mod nonlinear;
 mod periph_proto;
 mod periph_sync;
 mod reactive;
+mod serial_links;
 #[cfg(test)]
 mod tests;
 
@@ -107,6 +108,7 @@ pub struct Circuit {
     pub la_trigger: i32,
     /// Passive virtual oscilloscope probes watching wire pin nodes `(scope_id, pin_ids)`.
     pub wire_scopes: Vec<(String, Vec<String>)>,
+    serial_links: serial_links::SerialLinks,
 }
 
 impl Default for Circuit {
@@ -158,6 +160,7 @@ impl Default for Circuit {
             la_threshold_f: crate::LA_THRESHOLD_DEFAULT,
             la_trigger: -1,
             wire_scopes: Vec::new(),
+            serial_links: serial_links::SerialLinks::default(),
         }
     }
 }
@@ -178,6 +181,13 @@ impl Circuit {
     }
 
     pub fn solve(&mut self) -> Result<()> {
+        self.serial_links = serial_links::SerialLinks::default();
+        for component in &mut self.components {
+            if let Kind::SerialPort { uart, .. } = &mut component.kind {
+                uart.host_connected = false;
+                uart.host_received.clear();
+            }
+        }
         self.build_nets();
         self.circ_time = 1;
         self.last_motor_ps = 1;
@@ -279,6 +289,7 @@ impl Circuit {
         end: u64,
         max_dur: Option<std::time::Duration>,
     ) -> Result<()> {
+        self.open_auto_serial_ports()?;
         if !self.sim_started && self.nodes.is_empty() && !self.components.is_empty() {
             self.build_nets();
             self.reset_device_stamps();
@@ -308,6 +319,10 @@ impl Circuit {
                 break;
             }
             iter = iter.wrapping_add(1);
+            if (iter & 31) == 1 && self.poll_serial_ports()? {
+                self.solve_circuit()?;
+                self.ensure_analog_clock();
+            }
             if self.check_pending_serial() {
                 self.solve_circuit()?;
                 self.ensure_analog_clock();

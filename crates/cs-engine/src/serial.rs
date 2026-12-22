@@ -246,8 +246,27 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 
 /// Ensure a session exists in the registry.
 pub fn ensure_session(port_id: &str) {
+    ensure_session_with_mode(port_id, PrintMode::Ascii);
+}
+
+/// Initialize a port's display mode without changing an existing session.
+pub fn ensure_session_with_mode(port_id: &str, print_mode: PrintMode) {
     let mut map = sessions().lock().unwrap();
-    map.entry(port_id.to_string()).or_default();
+    map.entry(port_id.to_string()).or_insert_with(|| Monitor {
+        print_mode,
+        ..Default::default()
+    });
+}
+
+/// Drop logs, options and pending input without affecting other ports.
+pub fn remove_session(port_id: &str) {
+    let mut map = sessions().lock().unwrap();
+    map.remove(port_id);
+    dirty_set().lock().unwrap().remove(port_id);
+    HAS_PENDING_SEND.store(
+        map.values().any(Monitor::has_send),
+        std::sync::atomic::Ordering::Release,
+    );
 }
 
 /// Append an output byte (from MCU/device TX) to the given session's out_log.
@@ -699,6 +718,12 @@ impl SerialLink {
         }
         #[cfg(feature = "native-serial")]
         {
+            if !(5..=8).contains(&self.config.data_bits) {
+                return Err(SerialError::Open(format!(
+                    "Cannot open port {}: host serial supports 5 to 8 data bits.",
+                    self.config.name
+                )));
+            }
             let mut builder = serialport::new(&self.config.name, self.config.baud_rate)
                 .timeout(Duration::from_millis(1));
             builder = builder.data_bits(match self.config.data_bits {
@@ -774,12 +799,23 @@ impl SerialLink {
             #[cfg(feature = "native-serial")]
             Backend::Real(port) => {
                 if !self.to_host.is_empty() {
-                    let buf: Vec<u8> = self.to_host.drain(..).collect();
-                    if let Err(e) = port.write_all(&buf) {
-                        return Err(SerialError::Io(e.to_string()));
+                    let (first, _) = self.to_host.as_slices();
+                    match port.write(first) {
+                        Ok(written) => {
+                            self.to_host.drain(..written);
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) => {}
+                        Err(e) => return Err(SerialError::Io(e.to_string())),
                     }
                 }
-                let n = port.bytes_to_read().unwrap_or(0) as usize;
+                let n = port
+                    .bytes_to_read()
+                    .map_err(|error| SerialError::Io(error.to_string()))?
+                    .min(4096) as usize;
                 if n > 0 {
                     let mut buf = vec![0u8; n];
                     match port.read(&mut buf) {
@@ -797,6 +833,29 @@ impl SerialLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_session_discards_stale_logs_and_pending_input_only_for_that_port() {
+        let _guard = test_lock();
+        let first = "remove-session-first";
+        let second = "remove-session-second";
+        publish_out(first, b'A');
+        send_text(first, "old");
+        send_text(second, "keep");
+        set_paused(first, true);
+        remove_session(first);
+        assert!(out_text(first).is_empty());
+        assert!(take_send(first).is_empty());
+        assert!(!paused(first));
+        ensure_session_with_mode(first, PrintMode::Hex);
+        ensure_session_with_mode(first, PrintMode::Ascii);
+        publish_out(first, 0xA5);
+        assert_eq!(out_text(first), "A5 ");
+        assert!(has_pending_send());
+        assert_eq!(take_send(second), b"keep");
+        remove_session(first);
+        remove_session(second);
+    }
 
     #[test]
     fn dec_to_base_matches_cpp() {

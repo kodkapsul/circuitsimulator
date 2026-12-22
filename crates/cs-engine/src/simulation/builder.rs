@@ -1104,6 +1104,7 @@ impl Circuit {
             la_threshold_f: crate::LA_THRESHOLD_DEFAULT,
             la_trigger: -1,
             wire_scopes: Vec::new(),
+            serial_links: super::serial_links::SerialLinks::default(),
         })
     }
 

@@ -444,7 +444,7 @@ impl Kind {
                 }
             }
             (Kind::SerialPort { uart, .. }, Kind::SerialPort { uart: prev, .. }) => {
-                *uart = prev.clone();
+                *uart = prev.clone_runtime();
             }
             (Kind::SerialTerm { uart, .. }, Kind::SerialTerm { uart: prev, .. }) => {
                 *uart = prev.clone();

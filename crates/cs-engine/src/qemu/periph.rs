@@ -852,7 +852,9 @@ impl QemuTwi {
                         p.set_pin_mode(PinMode::Output);
                     }
                 }
-                self.module.set_mode(mode, now, pins, self.pins);
+                if self.module.mode != mode {
+                    self.module.set_mode(mode, now, pins, self.pins);
+                }
                 let mut val = value;
                 if val & (1 << 5) != 0 {
                     val &= !(1 << 5);
@@ -1004,7 +1006,7 @@ impl QemuTwi {
                         let is_addr = self.first_byte;
                         self.first_byte = false;
                         let write = if is_addr { b & 1 == 0 } else { true };
-                        self.module.master_write(b, is_addr, write, pins, self.pins);
+                        self.start_master_write(b, is_addr, write, now, pins);
                         return;
                     }
                     return;
@@ -1023,12 +1025,19 @@ impl QemuTwi {
                     self.module.master_read(ack, now, pins, self.pins);
                     return;
                 }
-                3 | 4 => {
+                3 => {
                     self.cmd[self.cmd_idx] |= CMD_DONE;
                     self.cmd_idx += 1;
                     self.module.master_stop(pins, self.pins);
                     self.busy = false;
-                    self.int_raw |= INT_TRANS_COMPLETE | INT_END_DETECT;
+                    self.int_raw |= INT_TRANS_COMPLETE;
+                    return;
+                }
+                4 => {
+                    self.cmd[self.cmd_idx] |= CMD_DONE;
+                    self.cmd_idx += 1;
+                    self.module.due = None;
+                    self.int_raw |= INT_END_DETECT;
                     return;
                 }
                 _ => {
@@ -1042,12 +1051,12 @@ impl QemuTwi {
         self.int_raw |= INT_TRANS_COMPLETE;
     }
 
-    pub fn on_state(&mut self, state: TwiState, now: u64, pins: &mut [IoPin]) {
+    pub fn on_state(&mut self, state: TwiState, now: u64, pins: &mut [IoPin]) -> Option<(u8, u8)> {
         if self.family != TwiFamily::Esp32 || self.err_stop {
             if self.family == TwiFamily::Stm32 && state == TwiState::Start {
                 self.sr1 |= I2C_SB;
             }
-            return;
+            return None;
         }
         match state {
             TwiState::Start | TwiState::RepStart => {
@@ -1062,7 +1071,7 @@ impl QemuTwi {
                 if self.byte_count > 0 {
                     if let Some(b) = self.tx_fifo.pop_front() {
                         self.byte_count = self.byte_count.saturating_sub(1);
-                        self.module.master_write(b, false, true, pins, self.pins);
+                        self.start_master_write(b, false, true, now, pins);
                     }
                 } else {
                     if self.cmd_idx < 16 {
@@ -1100,6 +1109,22 @@ impl QemuTwi {
                 self.module.master_stop(pins, self.pins);
             }
             _ => {}
+        }
+        self.update_irq()
+    }
+
+    fn start_master_write(
+        &mut self,
+        byte: u8,
+        is_addr: bool,
+        write: bool,
+        now: u64,
+        pins: &mut [IoPin],
+    ) {
+        self.module
+            .master_write(byte, is_addr, write, pins, self.pins);
+        if self.module.due.is_none_or(|due| due <= now) {
+            self.module.due = Some(now.saturating_add(self.module.clock_period.max(1)));
         }
     }
 

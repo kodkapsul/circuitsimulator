@@ -4702,11 +4702,8 @@ impl CircuitCanvas {
     #[qslot]
     fn import_path(&mut self, url: String) {
         let path = strip_file_url(&url);
-        match std::fs::read_to_string(&path) {
-            Ok(src) => {
-                let c = self.inner.import_circ1(&src);
-                self.apply(c);
-            }
+        match self.inner.import_circuit_path(&path) {
+            Ok(c) => self.apply(c),
             Err(e) => eprintln!("import circuit: {e}"),
         }
     }

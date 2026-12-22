@@ -5,7 +5,9 @@ use std::sync::Arc;
 use super::draw;
 use super::export::paint;
 use super::export::text;
-use super::{Align, Canvas, Color, Draw, ImageBuf, PaintCtx, Palette, Point, Rect, TextStyle};
+use super::{
+    Align, Canvas, Color, Draw, ImageBuf, Item, PaintCtx, Palette, Point, Rect, TextStyle,
+};
 use skrifa::{GlyphId, MetadataProvider, instance::LocationRef, instance::Size};
 use vello::kurbo::{
     Affine, Arc as KArc, BezPath, Circle, Ellipse, Rect as KRect, RoundedRect, Shape, Stroke,
@@ -47,6 +49,58 @@ pub fn record(
     record_at(
         scene, canvas, palette, width, height, 0, 0, width, height, dpr,
     );
+}
+
+/// Append a component preview using the same viewport and painter as the circuit.
+pub fn append_placement_preview(
+    scene: &mut Scene,
+    canvas: &Canvas,
+    palette: &Palette,
+    item: &Item,
+    width: u32,
+    height: u32,
+    dpr: f64,
+) {
+    let vp = canvas.viewport();
+    let zoom = vp.zoom();
+    let s = (zoom * dpr).max(1e-6);
+    let center = vp.center();
+    let world = Affine::new([
+        s,
+        0.0,
+        0.0,
+        s,
+        width as f64 * 0.5 - center.x * s,
+        height as f64 * 0.5 - center.y * s,
+    ]);
+    let mut draw = VelloDraw {
+        scene,
+        stack: vec![world],
+        clips: Vec::new(),
+        view_w: width as f64,
+        view_h: height as f64,
+        zoom,
+    };
+    let ctx = PaintCtx {
+        canvas,
+        pal: palette,
+        scale: zoom,
+        item_id: "",
+        on_board: false,
+        active_item_id: None,
+    };
+    paint::paint_item(
+        &mut draw,
+        &ctx,
+        canvas.scene(),
+        item,
+        &rustc_hash::FxHashSet::default(),
+    );
+    while let Some(open) = draw.clips.pop() {
+        if open {
+            draw.scene.pop_layer();
+        }
+    }
 }
 
 /// Record the circuit into a texture that covers one rectangle of the full frame.

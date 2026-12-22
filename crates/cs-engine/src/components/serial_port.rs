@@ -70,6 +70,7 @@ impl SerialPort {
             baud_rate: self.baud_rate,
             data_bits: self.data_bits,
             stop_bits: self.stop_bits,
+            auto_open: self.auto_open,
             uart: SerialUart::default(),
         }
     }
@@ -141,7 +142,7 @@ impl Component for SerialPort {
                 SerialPort::get_port,
                 SerialPort::set_port,
             )
-            .with_info("Name of the Serial Port (in-process serial monitor only; host OS port open is not yet supported)."),
+            .with_info("Host serial port name, such as COM3 or /dev/ttyUSB0."),
             PropDef::int(
                 "Baud",
                 "Baud Rate",

@@ -194,8 +194,25 @@ The separate `cs-egui` prototype opens a circuit view:
 cargo run -p cs-egui -- path/to/circuit.sim1
 ```
 
-You can also start it without a file and enter a circuit path or drop a circuit
-file onto the window. Failed loads leave the current circuit unchanged.
+Starting without a file opens an empty, untitled circuit ready for editing and
+simulation. Use Open to choose a circuit with the native file picker, or drop
+a circuit file onto the window. Failed loads leave the current circuit unchanged.
+The File, Edit, View and Simulation menus provide access to the available
+operations; the toolbar remains available for common actions.
+Open Circuit Settings from the toolbar or Simulation menu to change the canvas
+size, animations, symbols, simulation speed, reactive step and nonlinear iteration
+limit. Changes are undoable and saved in the circuit file. Settings can be edited
+only while simulation is stopped; each setting can be restored to the app default.
+During simulation the Simulation Time card shows timing, speed, load, tick FPS and
+the active MCU. Close it or use the Simulation Info toolbar button to toggle it;
+its current-flow animation slider also works while paused. GUI load measures time
+spent in the viewer's update function, excluding asynchronous GPU execution.
+
+ESP32 co-simulation requires the patched QEMU with the `esp32-cs` machine and
+ESP32 ROM files; a standard or older SimulIDE QEMU is not interchangeable.
+Place the emulator and its runtime libraries in `data/qemu-cosim/bin` beside
+the application, and the ROM files in `data/bin/esp32/rom/bin`.
+`CS_QEMU_DIR` takes precedence when selecting an emulator.
 
 It uses the same wgpu device for Vello and egui and displays the GPU texture
 without a CPU readback. Use the wheel to pan vertically, Ctrl/Cmd+wheel to zoom at
@@ -226,10 +243,22 @@ or selected wire to move the group, or press Delete to remove it. Attached wires
 remain connected during moves; deleting components also removes their attached
 wires. Right-clicking a selected group preserves its selection.
 Right-click a component for copy, cut, remove, properties, rotation and mirror
-commands. Ctrl+C/X copies or cuts the selected component, and Ctrl+V pastes it
-at the canvas pointer while the copied circuit is still on the system clipboard.
-The copied selection is available until another circuit is opened.
-Right-click empty canvas space for Paste, Undo (Ctrl+Z) and Redo (Ctrl+Y).
+commands. Ctrl+C/X copies or cuts the selection to the system clipboard, and
+Ctrl+V pastes it at the canvas pointer, including between application instances.
+Copied components retain their original resource directory as an absolute path.
+Right-click empty canvas space for Paste, Undo (Ctrl+Z), Redo (Ctrl+Y), and
+Import Circuit. Import overlays a `.circ1`, `.sim1`, or `.sim2` file at its
+original coordinates and can be undone in one step. Choose the file using the
+native picker; unsupported components and invalid files are reported without changing
+the current circuit. Import is disabled while simulation is running or paused.
+Imported components retain their original resource directory as an absolute path
+in the saved circuit. Keep those resources at that location when moving or
+sharing the saved circuit. For transferred components, local XML item libraries
+are resolved from that source directory rather than the destination project.
+Choose Save Circuit as Image from the File menu or the empty-canvas context
+menu. PNG, JPEG and BMP export the current viewport; SVG exports the drawing
+area as vectors. Include the desired extension in the file name. Image export
+is available while stopped.
 Menu Paste uses the application's copied selection and places it at the
 right-click position.
 Copying and cutting individual wires are not supported. Right-click a wire to
@@ -248,32 +277,105 @@ segment's axis, not both coordinates of the corner: the corner can still slide
 along that segment until the next turn is confirmed. Diagonal clicks fix their
 endpoint. Shift-click or Shift-drag a junction to select
 or move it instead of drawing. Wires cannot start directly from another wire.
-Undo restores moves, deletions and completed wires. Adding new components from a
-palette is not yet implemented. Components, wires and their properties cannot be edited while
-running or paused.
+Undo restores moves, deletions and completed wires. The Components sidebar uses
+the standard component catalog and its bundled icons; search by name or expand
+categories, then
+drag a component onto the canvas or click it and click the canvas to place it.
+After a circuit is saved or opened, the sidebar also lists local subcircuits
+and item libraries found beside it and in its `data` directory. Use Refresh
+local components after adding or removing files. An untitled circuit discovers
+these components after its first save. Refresh checks for catalog changes that
+would redirect a placed top-level subcircuit or MCU.
+The symbol follows the pointer. In click-to-place mode, R rotates it and each
+canvas click places another copy; Escape or right-click on the canvas cancels.
+Dragging places one copy on release. Each placement snaps to the circuit grid
+and supports Undo/Redo. Missing component resources are reported in the sidebar.
+Components, wires and their properties cannot be edited while running or paused.
 Live controls only change the simulation's runtime state. When stopped,
 double-click a component to edit its available properties in a child window.
+The Show checkboxes control the component label and the one property value
+displayed on the canvas. Drag either label to reposition it without moving
+the component.
 Text edits require Enter or Apply; changes are used by the next simulation.
 Undo and Redo are available while stopped. Save writes the current `.circ1` or
-`.sim1` file only if it has not changed on disk; Save As creates a new file
-in the same directory to preserve relative file references. Unsaved changes
-are confirmed before opening another circuit or closing the application.
+`.sim1` file only if it has not changed on disk; Save As opens the native file
+picker and creates a new file in the same directory to preserve relative file
+references. An untitled circuit's first save can be in any directory; relative
+file references are resolved from that directory after saving. File > New Circuit
+starts a new blank circuit. Unsaved changes are confirmed before creating or
+opening another circuit or closing the application; simulation is stopped first.
+The file shortcuts are Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S; they are inactive
+while a text field has keyboard focus or a blocking dialog is open.
 Save writes in place, so a failed write may leave a partially written file.
 The properties window closes when simulation starts; no component-property
-hover popup is shown. Subcircuit-exposed properties are not yet supported.
+hover popup is shown. For a subcircuit, the window also shows editable
+properties of components marked as exposed in its source circuit. Changes are
+stored per instance and support Undo/Redo. Exposed property values currently
+cannot contain `<`, double quotes or line breaks.
+
+When stopped, right-click a single top-level MCU for Load Firmware, Reload
+Firmware, Load EEPROM data from file, or Save EEPROM data to file. Use the
+native file picker to select the file.
+EEPROM imports support `.data`, Intel HEX and binary files. Exports create new
+`.data` or `.bin` files and never overwrite an existing file. Imports and firmware
+changes support Undo/Redo and target only the clicked MCU. EEPROM is included in
+the circuit file only when that MCU's Save EEPROM option is enabled. These menu
+actions are not yet available for MCUs inside subcircuits or QEMU devices.
+Main MCU selects the default device for this open circuit; the first top-level
+MCU is used until one is selected. This choice survives simulation stop/start
+but is reset when a circuit is opened and is not saved in the circuit file.
+Open MCU monitor inspects the clicked MCU without changing the Main MCU.
+It is also available while running or paused; file operations and Main MCU
+changes remain disabled then.
+
+Open Monitor lists that MCU's actual USART, TWI and SPI modules (for example
+USART0, TWI and SPI). Each port has its own window with TX (sent by MCU) and
+RX (received by MCU) logs. These use the shared Rust serial-monitor pipeline,
+including completed SPI transfers in master and slave mode; aborted partial
+SPI bytes are not logged. The windows are currently available for top-level
+MCUs, not nested MCUs or QEMU devices.
+USART windows can send UTF-8 text with optional CR, or one decimal byte
+(0-255), to that specific port while simulation is running and unpaused.
+TWI and SPI windows are read-only bus monitors. ASCII, HEX, DEC, OCT and BIN
+display modes affect subsequently captured bytes, not existing log text.
+Clear removes the port's logs. Pause capture discards new log bytes without
+pausing the simulation; closing a window resumes capture. Each direction's
+log is bounded to about 100 KB by the shared serial logger.
+Stopping preserves logs for inspection. Starting a new run clears the circuit's
+logs and pending sends, and resumes capture; display mode and CR preferences
+are retained for windows that remain open. Opening another circuit closes
+the peripheral windows and discards their sessions.
+
+For Serial Terminal and Serial Port, click the component's Open button or
+right-click it and choose Open Serial Monitor. ESP-01 also offers the monitor
+from its context menu. Terminal text defaults to a CRLF line ending; choose
+another ending when needed. Each component has its own sent and received logs.
+The ESP-01 monitor is read-only: connect a terminal to its UART pins to send AT
+commands. ESP-01 networking is simulated, not a real Wi-Fi connection.
+
+Serial Port can bridge its circuit pins to a host COM/TTY device. Set Port Name,
+baud rate, data bits and stop bits in its properties, start the simulation, and
+use Open host port in its monitor. Auto Open opens the configured port on
+simulation start; stopping releases it. Host ports support 5–8 data bits. Builds
+without the `native-serial` feature report an error when opening a host device.
+The same Auto Open setting is available to the headless engine.
 
 The Console button shows or hides the simulation log. It displays the latest
 1,000 entries from the shared simulation logger, with a Clear button; messages
 continue to be written to the terminal.
 
-The MCU monitor button opens a read-only view of the first simulated MCU's
+The MCU monitor toolbar button opens a read-only view of the Main MCU's
 status bits, program counter, named registers, RAM, flash and EEPROM. The PC
 can be displayed in program words or bytes; Flash can follow the PC. It
 refreshes while open, including when paused. Memory and registers are not
 available for every device (such as QEMU). Use the Registers tab to add or
 remove named registers in the Watch tab. Watches are kept while stopping and
 restarting the same circuit, but are cleared when a circuit is opened and are
-not saved between application sessions. Arbitrary expressions and source
+not saved between application sessions. Switching to another MCU clears the
+watches and register filter so addresses from different devices are not mixed.
+The toolbar reopens the Main MCU view; the context menu can target a different
+MCU in the same window. Monitor data is read from the simulation worker, not
+the editor's inactive MCU. Arbitrary expressions and source
 variables are not yet supported.
 
 The simulation runs from the loaded circuit's source in a separate canvas.

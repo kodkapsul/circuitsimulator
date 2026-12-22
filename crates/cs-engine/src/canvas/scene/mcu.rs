@@ -19,6 +19,30 @@ impl Scene {
         self.mcu_snap()
     }
 
+    pub fn mcu_snap_for(&self, id: &str) -> Option<McuSnap> {
+        if let Some(item) = self.items.iter().find(|item| item.id == id) {
+            return match &item.kind {
+                Part::Mcu(mcu) => Some(McuSnap::from_mcu(id, &mcu.mcu)),
+                Part::QemuDevice(_) => {
+                    Some(McuSnap::from_qemu(id, DebugSession::global().remote_pc()))
+                }
+                _ => None,
+            };
+        }
+        self.hidden.iter().find_map(|component| {
+            if component.id != id {
+                return None;
+            }
+            match &component.kind {
+                Kind::Mcu(mcu) => Some(McuSnap::from_mcu(id, mcu)),
+                Kind::QemuDevice(_) => {
+                    Some(McuSnap::from_qemu(id, DebugSession::global().remote_pc()))
+                }
+                _ => None,
+            }
+        })
+    }
+
     pub fn mcu_snap(&self) -> McuSnap {
         self.items
             .iter()
@@ -75,6 +99,8 @@ impl Scene {
     pub fn snapshot_subcircuits(&self, search: &SubcSearch) -> Vec<SubcTreeNode> {
         let mut result = Vec::new();
         for it in &self.items {
+            let item_search = search.with_source_dir(it.source_dir.as_deref());
+            let search = &item_search;
             if let Part::Subcircuit(subc) = &it.kind {
                 let device = &subc.device;
                 let nested_src = &subc.nested_src;
@@ -146,7 +172,8 @@ impl Scene {
     ) -> Vec<ProgrammableDevice> {
         let mut devices = Vec::new();
         for it in &self.items {
-            self.collect_item_programmable_devices(it, search, &mut devices);
+            let item_search = search.with_source_dir(it.source_dir.as_deref());
+            self.collect_item_programmable_devices(it, &item_search, &mut devices);
         }
 
         // Sort keys built once: board-mounted MCUs group under their board, matching C++

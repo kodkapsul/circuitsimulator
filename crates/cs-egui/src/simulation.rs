@@ -11,8 +11,11 @@ use cs_engine::canvas::vello_draw;
 use cs_engine::canvas::{Canvas, Palette, Point};
 use cs_engine::mcu::McuSnap;
 use cs_engine::settings;
+use cs_engine::subcircuit::SubcSearch;
 use eframe::egui;
 use vello::Scene;
+
+use crate::peripheral_monitor::SerialOperation;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -31,7 +34,52 @@ pub struct Frame {
     pub simulated_ps: u64,
     pub average_speed_percent: Option<f64>,
     pub target_speed_percent: f64,
+    pub real_speed_percent: Option<f64>,
+    pub sim_load_percent: Option<f64>,
+    pub fps: Option<f64>,
     pub warning: Option<String>,
+}
+
+struct Telemetry {
+    reference: Instant,
+    reference_ps: u64,
+    ticks: u64,
+    real_speed_percent: Option<f64>,
+    sim_load_percent: Option<f64>,
+    fps: Option<f64>,
+}
+
+impl Telemetry {
+    fn new(now: Instant, simulated_ps: u64) -> Self {
+        Self {
+            reference: now,
+            reference_ps: simulated_ps,
+            ticks: 0,
+            real_speed_percent: None,
+            sim_load_percent: None,
+            fps: None,
+        }
+    }
+
+    fn reset_interval(&mut self, now: Instant, simulated_ps: u64) {
+        self.reference = now;
+        self.reference_ps = simulated_ps;
+        self.ticks = 0;
+    }
+
+    fn tick(&mut self, now: Instant, simulated_ps: u64, duration: Duration, interval: Duration) {
+        let load = duration.as_secs_f64() / interval.as_secs_f64() * 100.0;
+        self.sim_load_percent = Some(self.sim_load_percent.map_or(load, |old| (old + load) * 0.5));
+        self.ticks += 1;
+        let elapsed = now.duration_since(self.reference).as_secs_f64();
+        if elapsed >= 1.0 {
+            self.real_speed_percent = Some(
+                simulated_ps.saturating_sub(self.reference_ps) as f64 / 1e12 / elapsed * 100.0,
+            );
+            self.fps = Some(self.ticks as f64 / elapsed);
+            self.reset_interval(now, simulated_ps);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,7 +142,12 @@ enum Command {
     },
     Key(Key),
     ReleaseKeys,
-    Registers,
+    CurrentSpeed(i32),
+    Registers(Option<String>),
+    SerialPort {
+        uid: String,
+        operation: SerialOperation,
+    },
     Pause,
     Resume,
     Stop,
@@ -119,7 +172,16 @@ pub enum Key {
 pub enum Event {
     Started,
     Paused,
-    Registers(Option<RegisterSnapshot>),
+    Registers {
+        uid: Option<String>,
+        snapshot: Option<RegisterSnapshot>,
+    },
+    SerialPort {
+        uid: String,
+        open: bool,
+        operation: SerialOperation,
+        error: Option<String>,
+    },
     Eeprom(Vec<(String, Vec<u8>)>),
     Failed(String),
     Stopped,
@@ -136,7 +198,29 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(source: String, path: String, ctx: egui::Context) -> io::Result<Self> {
+    #[cfg(test)]
+    pub fn start(
+        source: String,
+        path: String,
+        ctx: egui::Context,
+        main_mcu: Option<String>,
+    ) -> io::Result<Self> {
+        Self::start_with_search(
+            source,
+            path,
+            ctx,
+            main_mcu,
+            SubcSearch::default().with_standard_catalog(),
+        )
+    }
+
+    pub fn start_with_search(
+        source: String,
+        path: String,
+        ctx: egui::Context,
+        main_mcu: Option<String>,
+        search: SubcSearch,
+    ) -> io::Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let frame = Arc::new(Mutex::new(None));
@@ -149,6 +233,8 @@ impl Worker {
                 run(
                     source,
                     path,
+                    main_mcu,
+                    search,
                     &ctx,
                     receiver,
                     &sender,
@@ -195,6 +281,18 @@ impl Worker {
     pub fn pause(&self) -> Result<(), String> {
         self.commands
             .send(Command::Pause)
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn set_current_speed(&self, slider: i32) -> Result<(), String> {
+        self.commands
+            .send(Command::CurrentSpeed(slider))
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn serial_port(&self, uid: String, operation: SerialOperation) -> Result<(), String> {
+        self.commands
+            .send(Command::SerialPort { uid, operation })
             .map_err(|error| format!("Simulation worker disconnected: {error}"))
     }
 
@@ -249,9 +347,9 @@ impl Worker {
             .map_err(|error| format!("Simulation worker disconnected: {error}"))
     }
 
-    pub fn request_registers(&self) -> Result<(), String> {
+    pub fn request_registers(&self, uid: Option<&str>) -> Result<(), String> {
         self.commands
-            .send(Command::Registers)
+            .send(Command::Registers(uid.map(str::to_owned)))
             .map_err(|error| format!("Simulation worker disconnected: {error}"))
     }
 
@@ -314,6 +412,7 @@ fn publish_frame(
     view: View,
     slot: &Mutex<Option<Frame>>,
     ctx: &egui::Context,
+    telemetry: &Telemetry,
 ) -> Result<(), String> {
     let mut scene = Scene::new();
     vello_draw::record(
@@ -330,6 +429,9 @@ fn publish_frame(
         simulated_ps: canvas.circ_time(),
         average_speed_percent: canvas.simulation_average_speed_percent(),
         target_speed_percent: canvas.circ_settings().speed_percent(),
+        real_speed_percent: telemetry.real_speed_percent,
+        sim_load_percent: telemetry.sim_load_percent,
+        fps: telemetry.fps,
         warning: canvas.sim_warning().map(str::to_owned),
     };
     *slot
@@ -342,6 +444,8 @@ fn publish_frame(
 fn run(
     source: String,
     path: String,
+    main_mcu: Option<String>,
+    search: SubcSearch,
     ctx: &egui::Context,
     commands: Receiver<Command>,
     events: &Sender<Event>,
@@ -349,7 +453,24 @@ fn run(
     pending_view: &Mutex<Option<View>>,
 ) {
     let mut canvas = Canvas::new();
-    if let Err(error) = canvas.load_circ1(&source, Some(path)) {
+    canvas.set_catalog(search.catalog);
+    if let Some(dir) = search.data_dirs.first() {
+        let Some(dir) = dir.to_str() else {
+            notify(
+                events,
+                ctx,
+                Event::Failed(format!(
+                    "Project path is not valid Unicode: {}",
+                    dir.display()
+                )),
+            );
+            notify(events, ctx, Event::Stopped);
+            return;
+        };
+        canvas.set_project_dir(Some(dir.to_owned()));
+    }
+    let path = (!path.is_empty()).then_some(path);
+    if let Err(error) = canvas.load_circ1(&source, path) {
         notify(
             events,
             ctx,
@@ -358,6 +479,7 @@ fn run(
         notify(events, ctx, Event::Stopped);
         return;
     }
+    canvas.set_active_device_id(main_mcu);
     canvas.power_on();
     if let Some(error) = canvas.sim_error() {
         notify(
@@ -373,6 +495,7 @@ fn run(
     let fps = settings::get().fps.clamp(1, 100);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut deadline = Instant::now() + interval;
+    let mut telemetry = Telemetry::new(Instant::now(), canvas.circ_time());
     let mut view = None;
     let mut paused = false;
     let mut pointer_queue = VecDeque::new();
@@ -413,7 +536,7 @@ fn run(
                 break 'worker;
             }
             if let Some(view) = view {
-                if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                     notify(events, ctx, Event::Failed(error));
                     break 'worker;
                 }
@@ -457,7 +580,7 @@ fn run(
                 break 'worker;
             }
             if let Some(view) = view {
-                if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                     notify(events, ctx, Event::Failed(error));
                     break 'worker;
                 }
@@ -482,7 +605,7 @@ fn run(
                         pointer_queue.push_front(Pointer::Release(scene));
                     }
                     if let Some(view) = view {
-                        if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                        if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                             notify(events, ctx, Event::Failed(error));
                             break;
                         }
@@ -502,11 +625,12 @@ fn run(
                         break;
                     }
                     paused = false;
+                    telemetry.reset_interval(Instant::now(), canvas.circ_time());
                     needs_tick = interacting;
                     keys_needing_tick.clone_from(&held_keys);
                     deadline = Instant::now() + interval;
                     if let Some(view) = view {
-                        if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                        if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                             notify(events, ctx, Event::Failed(error));
                             break;
                         }
@@ -530,7 +654,7 @@ fn run(
                         break;
                     }
                     if let Some(view) = view {
-                        if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                        if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                             notify(events, ctx, Event::Failed(error));
                             break;
                         }
@@ -552,18 +676,50 @@ fn run(
                     break;
                 }
                 if let Some(view) = view {
-                    if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                    if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                         notify(events, ctx, Event::Failed(error));
                         break;
                     }
                 }
             }
             Ok(Command::Key(key)) => key_queue.push_back(key),
-            Ok(Command::Registers) => notify(
-                events,
-                ctx,
-                Event::Registers(RegisterSnapshot::from_mcu(canvas.current_mcu_snap())),
-            ),
+            Ok(Command::CurrentSpeed(slider)) => canvas.set_curr_speed_slider(slider),
+            Ok(Command::Registers(uid)) => {
+                let snapshot = match uid.as_deref() {
+                    Some(uid) => canvas.mcu_snap_for(uid),
+                    None => Some(canvas.current_mcu_snap()),
+                }
+                .and_then(RegisterSnapshot::from_mcu);
+                notify(events, ctx, Event::Registers { uid, snapshot });
+            }
+            Ok(Command::SerialPort { uid, operation }) => {
+                let (open, error) = if let Some(circuit) = canvas.running_circuit_mut() {
+                    let result = match operation {
+                        SerialOperation::Open => circuit.open_serial_port(&uid),
+                        SerialOperation::Close => {
+                            circuit.close_serial_port(&uid);
+                            Ok(())
+                        }
+                        SerialOperation::Status => Ok(()),
+                    };
+                    (
+                        circuit.serial_port_is_open(&uid),
+                        result.err().map(|error| error.to_string()),
+                    )
+                } else {
+                    (false, Some("Simulation is not running".into()))
+                };
+                notify(
+                    events,
+                    ctx,
+                    Event::SerialPort {
+                        uid,
+                        open,
+                        operation,
+                        error,
+                    },
+                );
+            }
             Ok(Command::PointerMove(slot)) => match slot.lock() {
                 Ok(mut pending) => {
                     if let Some(point) = pending.take() {
@@ -590,7 +746,7 @@ fn run(
                         break;
                     }
                     if let Some(view) = view {
-                        if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                        if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                             notify(events, ctx, Event::Failed(error));
                             break;
                         }
@@ -618,13 +774,21 @@ fn run(
                 canvas.set_zoom(next.zoom);
                 canvas.set_center(next.center.x, next.center.y);
                 view = Some(next);
-                if let Err(error) = publish_frame(&canvas, next, frame, ctx) {
+                if let Err(error) = publish_frame(&canvas, next, frame, ctx, &telemetry) {
                     notify(events, ctx, Event::Failed(error));
                     break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                let tick_start = Instant::now();
                 let change = canvas.tick();
+                let now = Instant::now();
+                telemetry.tick(
+                    now,
+                    canvas.circ_time(),
+                    now.duration_since(tick_start),
+                    interval,
+                );
                 needs_tick = false;
                 keys_needing_tick.clear();
                 if let Some(scene) = pending_release.take() {
@@ -652,7 +816,7 @@ fn run(
                     notify(events, ctx, Event::Paused);
                 }
                 if let Some(view) = view {
-                    if let Err(error) = publish_frame(&canvas, view, frame, ctx) {
+                    if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
                         notify(events, ctx, Event::Failed(error));
                         break;
                     }
@@ -685,6 +849,8 @@ fn run(
 mod tests {
     use std::fs;
     use std::path::Path;
+
+    use cs_engine::canvas;
 
     use super::*;
 
@@ -771,6 +937,41 @@ mod tests {
     }
 
     #[test]
+    fn worker_opens_closes_and_reports_serial_ports() {
+        let source = r#"<circuit version="1.0.0">
+<item itemtype="SerialPort" CircId="Port-test" Port="loopback" />
+<item itemtype="SerialPort" CircId="Port-empty" Port="" />
+</circuit>"#;
+        let mut worker =
+            Worker::start(source.into(), String::new(), egui::Context::default(), None).unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        worker
+            .serial_port("Port-test".into(), SerialOperation::Open)
+            .unwrap();
+        wait_event(
+            &worker,
+            |event| matches!(event, Event::SerialPort { uid, open: true, error: None, .. } if uid == "Port-test"),
+        );
+        worker
+            .serial_port("Port-empty".into(), SerialOperation::Open)
+            .unwrap();
+        wait_event(
+            &worker,
+            |event| matches!(event, Event::SerialPort { uid, open: false, error: Some(_), .. } if uid == "Port-empty"),
+        );
+        worker
+            .serial_port("Port-test".into(), SerialOperation::Close)
+            .unwrap();
+        wait_event(
+            &worker,
+            |event| matches!(event, Event::SerialPort { uid, open: false, error: None, .. } if uid == "Port-test"),
+        );
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn register_snapshot_preserves_values_and_unavailable_addresses() {
         assert_eq!(RegisterSnapshot::from_mcu(McuSnap::default()), None);
         let snap = McuSnap {
@@ -805,6 +1006,109 @@ mod tests {
     }
 
     #[test]
+    fn worker_reads_the_requested_mcu_without_falling_back_to_the_first() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("cs-engine")
+            .join("tests")
+            .join("fixtures")
+            .join("components")
+            .join("AVR")
+            .join("AVR")
+            .join("register_test.sim1");
+        let source = r#"<circuit version="1.0.0">
+<item itemtype="Mcu" CircId="mega328-1" Frequency="1 MHz" savePGM="true" pgm="59909,47365,53247," />
+<item itemtype="Mcu" CircId="mega328-2" Frequency="1 MHz" savePGM="true" pgm="58634,47365,53247," />
+<item itemtype="Resistor" CircId="Resistor-1" />
+</circuit>"#;
+        let mut canvas = Canvas::new();
+        canvas
+            .load_circ1(source, Some(path.to_string_lossy().into_owned()))
+            .unwrap();
+        assert_eq!(canvas.mcu_snap_for("mega328-1").unwrap().flash[0], 0xEA05);
+        assert_eq!(canvas.mcu_snap_for("mega328-2").unwrap().flash[0], 0xE50A);
+        assert_eq!(canvas.current_mcu_snap().id, "mega328-1");
+        assert!(canvas.mcu_snap_for("missing").is_none());
+        assert!(canvas.mcu_snap_for("Resistor-1").is_none());
+
+        let mut worker = Worker::start(
+            source.into(),
+            path.to_string_lossy().into_owned(),
+            egui::Context::default(),
+            Some("mega328-2".into()),
+        )
+        .unwrap();
+        worker.set_view(view(0.0)).unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        wait_frame(&worker, view(0.0), 1_000_000_000);
+        worker.request_registers(Some("mega328-2")).unwrap();
+        let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let Event::Registers {
+            uid,
+            snapshot: Some(snapshot),
+        } = event
+        else {
+            panic!("expected running MCU registers");
+        };
+        assert_eq!(uid.as_deref(), Some("mega328-2"));
+        assert_eq!(snapshot.id, "mega328-2");
+        assert_eq!(snapshot.flash[0], 0xE50A);
+        worker.pause().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Paused));
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                sender
+                    .send(canvas.active_device_id().map(str::to_owned))
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .as_deref(),
+            Some("mega328-2")
+        );
+        for (uid, expected) in [
+            ("mega328-2", Some(0x5A)),
+            ("mega328-1", Some(0xA5)),
+            ("missing", None),
+            ("Resistor-1", None),
+        ] {
+            worker.request_registers(Some(uid)).unwrap();
+            let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            let Event::Registers {
+                uid: target,
+                snapshot,
+            } = event
+            else {
+                panic!("expected MCU registers");
+            };
+            assert_eq!(target.as_deref(), Some(uid));
+            if let Some(expected) = expected {
+                let snapshot = snapshot.expect("target MCU");
+                assert_eq!(snapshot.id, uid);
+                assert_eq!(
+                    snapshot
+                        .registers
+                        .iter()
+                        .find(|r| r.name == "PORTB")
+                        .unwrap()
+                        .value,
+                    Some(expected)
+                );
+            } else {
+                assert!(snapshot.is_none());
+            }
+        }
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn worker_returns_live_registers_while_paused() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -823,6 +1127,7 @@ mod tests {
             source.into(),
             path.to_string_lossy().into_owned(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         worker.set_view(view(0.0)).unwrap();
@@ -846,9 +1151,13 @@ mod tests {
             })
             .unwrap();
         let (id, pc, address, value) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-        worker.request_registers().unwrap();
+        worker.request_registers(None).unwrap();
         let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
-        let Event::Registers(Some(snap)) = event else {
+        let Event::Registers {
+            snapshot: Some(snap),
+            ..
+        } = event
+        else {
             panic!("expected MCU registers");
         };
         assert_eq!(snap.id, id);
@@ -872,13 +1181,14 @@ mod tests {
             "<circuit version=\"1.0.0\"/>".into(),
             "empty.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         wait_event(&worker, |event| matches!(event, Event::Started));
-        worker.request_registers().unwrap();
+        worker.request_registers(None).unwrap();
         assert!(matches!(
             worker.events.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Event::Registers(None)
+            Event::Registers { snapshot: None, .. }
         ));
         worker.stop().unwrap();
         wait_event(&worker, |event| matches!(event, Event::Stopped));
@@ -901,18 +1211,39 @@ mod tests {
             source,
             path.to_str().unwrap().into(),
             egui::Context::default(),
+            None,
         )
         .expect("start worker");
         worker.set_view(view(0.0)).unwrap();
         wait_event(&worker, |event| matches!(event, Event::Started));
+        worker.set_current_speed(300).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| sender.send(canvas.curr_speed()).unwrap())
+            .unwrap();
+        assert!(
+            (receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+                - canvas::curr_speed_from_slider(300))
+            .abs()
+                < 1e-10
+        );
         let mut running = wait_frame(&worker, view(0.0), 1);
-        while running.average_speed_percent.is_none() {
+        while running.average_speed_percent.is_none() || running.real_speed_percent.is_none() {
             running = wait_frame(&worker, view(0.0), running.simulated_ps + 1);
         }
         assert_eq!(running.target_speed_percent, 50.0);
         assert!(running.average_speed_percent.unwrap().is_finite());
+        assert!(running.real_speed_percent.unwrap().is_finite());
+        assert!(running.sim_load_percent.unwrap().is_finite());
+        assert!(running.fps.unwrap() > 0.0);
         worker.pause().unwrap();
         wait_event(&worker, |event| matches!(event, Event::Paused));
+        worker.set_current_speed(150).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| sender.send(canvas.curr_speed()).unwrap())
+            .unwrap();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), 1.0);
         worker.set_view(view(1.0)).unwrap();
         let paused = wait_frame(&worker, view(1.0), running.simulated_ps);
         thread::sleep(Duration::from_millis(120));
@@ -929,6 +1260,7 @@ mod tests {
         for x in 3..1003 {
             worker.set_view(view(f64::from(x))).unwrap();
         }
+
         let resumed = wait_frame(&worker, view(1002.0), paused.simulated_ps + 1);
         assert!(resumed.average_speed_percent.unwrap().is_finite());
         worker.stop().unwrap();
@@ -937,11 +1269,36 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_measures_ticks_and_excludes_pause_time() {
+        let start = Instant::now();
+        let mut telemetry = Telemetry::new(start, 0);
+        telemetry.tick(
+            start + Duration::from_secs(1),
+            500_000_000_000,
+            Duration::from_millis(25),
+            Duration::from_millis(20),
+        );
+        assert_eq!(telemetry.real_speed_percent, Some(50.0));
+        assert_eq!(telemetry.sim_load_percent, Some(125.0));
+        assert_eq!(telemetry.fps, Some(1.0));
+        telemetry.reset_interval(start + Duration::from_secs(11), 500_000_000_000);
+        telemetry.tick(
+            start + Duration::from_secs(12),
+            1_000_000_000_000,
+            Duration::from_millis(15),
+            Duration::from_millis(20),
+        );
+        assert_eq!(telemetry.real_speed_percent, Some(50.0));
+        assert_eq!(telemetry.sim_load_percent, Some(100.0));
+    }
+
+    #[test]
     fn worker_reports_load_failure() {
         let mut worker = Worker::start(
             "not a circuit".into(),
             "invalid.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .expect("start worker");
         let event = worker.events.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -961,6 +1318,7 @@ mod tests {
             INTERACTIVE_CIRCUIT.into(),
             "interactive.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         worker.set_view(view(0.0)).unwrap();
@@ -1060,6 +1418,7 @@ mod tests {
             INTERACTIVE_CIRCUIT.into(),
             "interactive.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         worker.set_view(view(0.0)).unwrap();
@@ -1184,6 +1543,7 @@ mod tests {
             INTERACTIVE_CIRCUIT.into(),
             "interactive.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         wait_event(&worker, |event| matches!(event, Event::Started));
@@ -1255,6 +1615,7 @@ mod tests {
             INTERACTIVE_CIRCUIT.into(),
             "interactive.sim1".into(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         wait_event(&worker, |event| matches!(event, Event::Started));

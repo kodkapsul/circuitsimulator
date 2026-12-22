@@ -3515,6 +3515,30 @@ fn test_serial_term_tx_and_rx_loopback() {
 }
 
 #[test]
+fn serial_terminal_exchanges_at_commands_with_esp01() {
+    let _guard = serial::test_lock();
+    let mut c = Circuit::new();
+    c.add_serial_term("Terminal-at-test", 115200)
+        .add_comp(Comp::esp01("ESP-at-test", 115200, false))
+        .connect("Terminal-at-test-tx", "ESP-at-test-pin1")
+        .connect("ESP-at-test-pin0", "Terminal-at-test-rx");
+    c.solve().unwrap();
+    serial::remove_session("Terminal-at-test:Terminal");
+    serial::remove_session("ESP-at-test:Serial");
+    serial::send_text("Terminal-at-test:Terminal", "AT\r\n");
+    c.run_ps(3_000_000_000).unwrap();
+    assert!(
+        serial::out_text("Terminal-at-test:Terminal").contains("OK"),
+        "terminal response: {:?}",
+        serial::out_text("Terminal-at-test:Terminal")
+    );
+    assert_eq!(serial::in_text("ESP-at-test:Serial"), "AT\r\n");
+    assert!(serial::out_text("ESP-at-test:Serial").contains("OK"));
+    serial::remove_session("Terminal-at-test:Terminal");
+    serial::remove_session("ESP-at-test:Serial");
+}
+
+#[test]
 fn test_serial_port_tx_and_rx_loopback() {
     let _guard = serial::test_lock();
     let mut c = Circuit::new();

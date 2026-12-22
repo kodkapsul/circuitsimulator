@@ -640,17 +640,7 @@ pub fn paint_item(
     for pin in interior_pins {
         paint_pin(d, ctx, scene, it, pin, connected_pins.contains(&pin.id));
     }
-    if !hide_pins_in_board_layout
-        && !matches!(
-            it.kind,
-            crate::components::Part::Subcircuit(_)
-                | crate::components::Part::Mcu(_)
-                | crate::components::Part::SubPackage(_)
-                | crate::components::Part::Node(_)
-        )
-        && it.show_id
-        && !it.label.is_empty()
-    {
+    if !hide_pins_in_board_layout && !it.is_node() && it.show_id && !it.label.is_empty() {
         let (lx, ly) = it.label_pos();
         d.push(lx, ly, it.label_rot as f64, 1.0, 1.0);
         d.text(

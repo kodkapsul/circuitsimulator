@@ -1,6 +1,7 @@
 //! CIRC1 file format import/export, clipboard serialization, circuit lowering, and ID allocation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::slice;
 
 use super::Scene;
@@ -57,22 +58,42 @@ fn hidden_mcu_circ1(id: &str, m: &crate::mcu::McuComp) -> String {
 
 impl Scene {
     pub fn selection_to_circ1(&self) -> Option<String> {
+        self.selection_to_circ1_with_origin(None)
+    }
+
+    pub(crate) fn selection_to_circ1_with_origin(&self, origin: Option<&str>) -> Option<String> {
         if !self.any_selected() {
             return None;
         }
         let mut s = Scene::new();
         s.settings = self.settings.clone();
+        let selected: Vec<String> = self
+            .items
+            .iter()
+            .filter(|it| it.selected)
+            .map(|it| it.id.clone())
+            .collect();
         for it in &self.items {
             if it.selected {
-                s.items.push(it.clone());
+                let mut item = it.clone();
+                if item.source_dir.is_none() {
+                    item.source_dir = origin.map(str::to_owned);
+                }
+                item.links.retain(|id| selected.contains(id));
+                s.items.push(item);
             }
         }
         for w in &self.wires {
-            if w.closed() && w.selected {
+            if w.selected
+                && pin_belongs(&w.start_pin, &selected)
+                && w.end_pin
+                    .as_deref()
+                    .is_some_and(|pin| pin_belongs(pin, &selected))
+            {
                 s.wires.push(w.clone());
             }
         }
-        if s.items.is_empty() && s.wires.is_empty() {
+        if s.items.is_empty() {
             return None;
         }
         Some(s.to_circ1())
@@ -89,8 +110,12 @@ impl Scene {
         search: &crate::subcircuit::SubcSearch,
     ) -> crate::Result<bool> {
         let incoming = Scene::from_circ1_with(src, search)?;
+        Ok(self.paste_scene(incoming, delta))
+    }
+
+    pub(crate) fn paste_scene(&mut self, incoming: Scene, delta: Point) -> bool {
         if incoming.items.is_empty() && incoming.wires.is_empty() {
-            return Ok(false);
+            return false;
         }
         self.clear_selection();
         let mut id_map = HashMap::new();
@@ -147,6 +172,7 @@ impl Scene {
             }
             self.add_saved_item(it);
         }
+        let mut wire_map = HashMap::new();
         for mut w in incoming.wires {
             if !w.closed() {
                 continue;
@@ -160,14 +186,37 @@ impl Scene {
             let Some(end) = remap_pin(&end_old, &id_map) else {
                 continue;
             };
+            let old_id = w.id.clone();
             w.id = self.alloc_wire_id();
+            wire_map.insert(old_id, w.id.clone());
             w.start_pin = start;
             w.end_pin = Some(end);
             w.translate(delta.x, delta.y);
             w.selected = true;
             self.wires.push(w);
         }
-        Ok(true)
+        for mut scope in incoming.wire_scopes {
+            scope.wire_ids = scope
+                .wire_ids
+                .iter()
+                .filter_map(|id| wire_map.get(id).cloned())
+                .collect();
+            if scope.wire_ids.is_empty() {
+                continue;
+            }
+            let base = scope.id.clone();
+            let mut n = 2;
+            while self
+                .wire_scopes
+                .iter()
+                .any(|existing| existing.id == scope.id)
+            {
+                scope.id = format!("{base}-{n}");
+                n += 1;
+            }
+            self.wire_scopes.push(scope);
+        }
+        true
     }
 
     fn alloc_id(&mut self, part: &Part) -> String {
@@ -185,7 +234,15 @@ impl Scene {
         c.max_nl_steps = self.settings.nl_steps;
         c.ps_per_sec = self.settings.ps_per_sec();
         for it in &self.items {
-            it.kind.add_to_circuit(&it.id, &mut c);
+            if let (Part::SdCard(sd), Some(dir)) = (&it.kind, &it.source_dir) {
+                let mut sd = sd.clone();
+                if !sd.file.is_empty() {
+                    sd.file = Path::new(dir).join(&sd.file).to_string_lossy().into_owned();
+                }
+                Part::SdCard(sd).add_to_circuit(&it.id, &mut c);
+            } else {
+                it.kind.add_to_circuit(&it.id, &mut c);
+            }
             if !it.links.is_empty() {
                 c.set_links(&it.id, it.links.clone());
             }
@@ -212,13 +269,31 @@ impl Scene {
         src: &str,
         search: &crate::subcircuit::SubcSearch,
     ) -> crate::Result<Self> {
+        Self::from_circ1_with_origin(src, search, None)
+    }
+
+    pub(crate) fn from_circ1_with_origin(
+        src: &str,
+        search: &crate::subcircuit::SubcSearch,
+        origin: Option<&str>,
+    ) -> crate::Result<Self> {
         let parsed = circ1::load_circ1(src)?;
         let mut s = Scene::new();
         s.settings = parsed.circ.clone();
+        let missing_positions: HashSet<String> = parsed
+            .items
+            .iter()
+            .filter(|item| item.graphic.pos.is_none())
+            .map(|item| item.circ_id.clone())
+            .collect();
 
         for it in parsed.items {
+            let source_dir = it.graphic.source_dir.as_deref().or(origin);
+            let item_search = search.with_source_dir(source_dir);
+            let search = &item_search;
             let (x, y) = it.graphic.pos.unwrap_or((0.0, 0.0));
             let mut item = Item::new(it.circ_id.clone(), x, y, it.part);
+            item.source_dir = source_dir.map(str::to_owned);
             item.rotation = it.graphic.rotation;
             item.hflip = it.graphic.hflip;
             item.vflip = it.graphic.vflip;
@@ -361,14 +436,39 @@ impl Scene {
                             &subc.exposed_overrides,
                         );
                     }
-                    subc.resolve_background(search.circuit_dir.as_deref());
+                    if let Some(dir) = item.source_dir.as_deref() {
+                        subc.resolve_background_from_origin(Path::new(dir));
+                    } else {
+                        subc.resolve_background(search.circuit_dir.as_deref());
+                    }
                     subc.refresh_board_children();
                 }
                 Part::SubPackage(sp) => {
-                    sp.resolve_background(search.circuit_dir.as_deref());
+                    if let Some(dir) = item.source_dir.as_deref() {
+                        sp.resolve_background_from_origin(Path::new(dir));
+                    } else {
+                        sp.resolve_background(search.circuit_dir.as_deref());
+                    }
+                }
+                Part::Shape(shape)
+                    if item.source_dir.is_some()
+                        && !shape.image_file.is_empty()
+                        && (!shape.embed_bck || shape.bck_data.is_empty()) =>
+                {
+                    shape.image_pixmap = None;
+                    if let Some(dir) = &search.circuit_dir {
+                        let path = dir.join(&shape.image_file);
+                        shape.load_image_from_path(&path, false);
+                    }
                 }
                 Part::WaveGen(wg) => {
-                    if wg.wav_data.is_none() && !wg.file.is_empty() {
+                    if item.source_dir.is_some() && !wg.file.is_empty() {
+                        let path = search.circuit_dir.as_ref().map(|dir| dir.join(&wg.file));
+                        wg.wav_data = path
+                            .and_then(|path| crate::wav::WavData::from_file(path).ok())
+                            .map(|wav| wav.samples);
+                    }
+                    if item.source_dir.is_none() && wg.wav_data.is_none() && !wg.file.is_empty() {
                         let candidate = search.circuit_dir.as_ref().map(|d| d.join(&wg.file));
                         let resolved = candidate.filter(|p| p.exists());
                         let wav_res = if let Some(p) = resolved {
@@ -398,6 +498,9 @@ impl Scene {
             }
         }
         for it in &mut s.items {
+            if !missing_positions.contains(&it.id) {
+                continue;
+            }
             for p in it.pins() {
                 if let Some(scene) = pin_pos.get(&p.id) {
                     let local = it.map_local(p.local);

@@ -1223,8 +1223,11 @@ impl EspUart {
                 return Drive::arm(t.saturating_add(bit), false, false);
             }
             self.rx_on = false;
+            if rx_high {
+                crate::serial::publish_in(&format!("{id}:Serial"), self.rx_byte);
+            }
             if rx_high && self.push_rx_with(id, self.rx_byte) {
-                let changed = self.apply_tx_bit();
+                let changed = self.apply_tx_bit_with_id(id);
                 let arm = if self.tx_bits_left > 0 || !self.tx_queue.is_empty() {
                     Some(t.saturating_add(bit))
                 } else {
@@ -1240,7 +1243,7 @@ impl EspUart {
         }
 
         if self.tx_bits_left > 0 || !self.tx_queue.is_empty() {
-            let changed = self.apply_tx_bit();
+            let changed = self.apply_tx_bit_with_id(id);
             let arm = if self.tx_bits_left > 0 || !self.tx_queue.is_empty() {
                 Some(t.saturating_add(bit))
             } else {
@@ -1283,6 +1286,20 @@ impl EspUart {
         let changed = self.tx_high != bit;
         self.tx_high = bit;
         changed
+    }
+
+    fn apply_tx_bit_with_id(&mut self, id: &str) -> bool {
+        let starting_byte = if self.tx_bits_left == 10 {
+            Some((self.tx_frame >> 1) as u8)
+        } else if self.tx_bits_left == 0 {
+            self.tx_queue.first().copied()
+        } else {
+            None
+        };
+        if let Some(byte) = starting_byte {
+            crate::serial::publish_out(&format!("{id}:Serial"), byte);
+        }
+        self.apply_tx_bit()
     }
 
     pub fn push_rx(&mut self, byte: u8) -> bool {

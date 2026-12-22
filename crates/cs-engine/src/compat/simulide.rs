@@ -650,6 +650,7 @@ fn parse_legacy_graphic_attrs(attrs: &[(String, String)]) -> GraphicAttrs {
     let mut g = GraphicAttrs::default();
     for (k, v) in attrs {
         match k.as_str() {
+            "SourceDir" => g.source_dir = Some(circ1::unescape_xml_attr(v)),
             "Pos" | "pos" => g.pos = parse_point(v),
             "rotation" | "Rotate" | "rot" => g.rotation = v.parse().unwrap_or(0.0),
             "hflip" => g.hflip = parse_flip(Some(v)),

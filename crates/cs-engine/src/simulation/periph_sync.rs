@@ -103,6 +103,21 @@ impl Circuit {
             .unwrap_or_default()
     }
 
+    pub fn mcu_snap_for(&self, id: &str) -> Option<McuSnap> {
+        self.components.iter().find_map(|component| {
+            if component.id != id {
+                return None;
+            }
+            match &component.kind {
+                Kind::Mcu(mcu) => Some(McuSnap::from_mcu(id, mcu)),
+                Kind::QemuDevice(_) => {
+                    Some(McuSnap::from_qemu(id, DebugSession::global().remote_pc()))
+                }
+                _ => None,
+            }
+        })
+    }
+
     pub fn poke_mcu_ram(&mut self, addr: u16, value: u8) -> bool {
         if let Some((_, m)) = self.first_mcu_mut() {
             m.device.set_monitor_ram(addr, value);

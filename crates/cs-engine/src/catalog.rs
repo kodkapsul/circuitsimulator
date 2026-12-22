@@ -86,6 +86,10 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -392,7 +396,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn has_subcircuit_package(circuit_file: &Path, device: &str) -> bool {
+pub(crate) fn has_subcircuit_package(circuit_file: &Path, device: &str) -> bool {
     if let Some(dir) = circuit_file.parent() {
         for suffix in [".package", "_LS.package"] {
             let p = dir.join(format!("{device}{suffix}"));

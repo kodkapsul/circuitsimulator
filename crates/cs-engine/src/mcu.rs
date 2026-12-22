@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cs_mcu::{CoreKind, Device, McuDesc, McuState};
 
+use crate::Error;
 use crate::debug::DebugSession;
 use crate::digital::{IoPin, PinAction, PinMode};
 use crate::logging;
@@ -85,6 +86,7 @@ pub struct McuComp {
     pub cached_mcu_id: String,
     pub cached_usart_port_ids: Vec<String>,
     pub cached_twi_port_ids: Vec<String>,
+    pub cached_spi_port_ids: Vec<String>,
 }
 
 /// Live MCU monitor dump (C++ `MCUMonitor::updateStep`).
@@ -251,6 +253,11 @@ impl McuComp {
             .into_iter()
             .map(|t| format!("{mcu_id}:{t}"))
             .collect();
+        let cached_spi_port_ids = device
+            .spi_names()
+            .into_iter()
+            .map(|s| format!("{mcu_id}:{s}"))
+            .collect();
         let rst_enabled = device.rst_enabled();
         let ext_osc = device.ext_osc();
         Self {
@@ -273,6 +280,7 @@ impl McuComp {
             firmware_dir: None,
             cached_usart_port_ids,
             cached_twi_port_ids,
+            cached_spi_port_ids,
         }
     }
 }
@@ -309,6 +317,12 @@ impl McuComp {
             .twi_names()
             .into_iter()
             .map(|t| format!("{mcu_id}:{t}"))
+            .collect();
+        self.cached_spi_port_ids = self
+            .device
+            .spi_names()
+            .into_iter()
+            .map(|s| format!("{mcu_id}:{s}"))
             .collect();
     }
 
@@ -501,9 +515,13 @@ impl McuComp {
             path.to_path_buf()
         };
 
-        if let Ok(src) = std::fs::read_to_string(&hex_path) {
-            let _ = self.device.load_hex(&src);
-        }
+        let src = std::fs::read_to_string(&hex_path)?;
+        self.device.load_hex(&src).map_err(|error| {
+            Error::Parse(format!(
+                "Cannot load firmware {}: {error}",
+                hex_path.display()
+            ))
+        })?;
         Ok(())
     }
 
@@ -661,6 +679,7 @@ impl McuComp {
         }
         if (self.cached_usart_port_ids.is_empty() && !self.device.usarts().is_empty())
             || (self.cached_twi_port_ids.is_empty() && !self.device.twi_names().is_empty())
+            || (self.cached_spi_port_ids.is_empty() && !self.device.spi_names().is_empty())
         {
             self.refresh_cached_port_ids();
         }
@@ -691,6 +710,14 @@ impl McuComp {
             let rx_bytes = self.device.take_twi_rx_bytes(t_idx);
             for b in rx_bytes {
                 crate::serial::publish_in(port_id, b);
+            }
+        }
+        for (s_idx, port_id) in self.cached_spi_port_ids.iter().enumerate() {
+            for byte in self.device.take_spi_tx_bytes(s_idx) {
+                crate::serial::publish_out(port_id, byte);
+            }
+            for byte in self.device.take_spi_rx_bytes(s_idx) {
+                crate::serial::publish_in(port_id, byte);
             }
         }
     }
@@ -790,12 +817,33 @@ fn find_mcu(device: &str, search: &SubcSearch) -> Option<McuSource> {
         dirs.push(d.join("data").join(device));
         dirs.push(d.join(device));
     }
+    if search.prefers_source_catalog(device) {
+        for dir in &dirs {
+            if let Some(src) = file_in_dir(dir, device) {
+                return Some(src);
+            }
+        }
+        return find_catalog_mcu(device, search);
+    }
     dirs.extend(search.data_dirs.iter().cloned());
     for dir in dirs {
         if let Some(src) = file_in_dir(&dir, device) {
             return Some(src);
         }
     }
+    if let Some(src) = find_catalog_mcu(device, search) {
+        return Some(src);
+    }
+    dirs = vec![PathBuf::from("data").join(device), PathBuf::from(device)];
+    for dir in dirs {
+        if let Some(src) = file_in_dir(&dir, device) {
+            return Some(src);
+        }
+    }
+    None
+}
+
+fn find_catalog_mcu(device: &str, search: &SubcSearch) -> Option<McuSource> {
     if let Some(item) = search.catalog.get(device) {
         let (mcu, package_base) = item.mcu_paths();
         if mcu.is_file() {
@@ -806,12 +854,6 @@ fn find_mcu(device: &str, search: &SubcSearch) -> Option<McuSource> {
             return Some(src);
         }
         if let Some(src) = file_in_dir(&dir.join(device), device) {
-            return Some(src);
-        }
-    }
-    dirs = vec![PathBuf::from("data").join(device), PathBuf::from(device)];
-    for dir in dirs {
-        if let Some(src) = file_in_dir(&dir, device) {
             return Some(src);
         }
     }
@@ -1359,6 +1401,7 @@ pub fn instantiate_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serial::{self, PrintMode};
 
     #[test]
     fn watch_format_matches_cpp() {
@@ -1426,6 +1469,83 @@ mod tests {
         assert_eq!(view.package.pins[1].id, "PORTA1");
         assert!(view.package.pins[2].unused());
         assert_eq!(view.package.pins[2].id, "Vdd");
+    }
+
+    #[test]
+    fn spi_monitor_publishes_completed_transfers_to_the_rebound_port() {
+        let _guard = serial::test_lock();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("components")
+            .join("AVR")
+            .join("AVR")
+            .join("mega328.mcu");
+        let desc = cs_mcu::parse_mcu_file(&path).unwrap();
+        let device = Device::from_desc("spi-log-original", desc).unwrap();
+        let mut mcu = McuComp::from_device(device);
+        mcu.rebind_id("spi-log-target");
+        let target = "spi-log-target:SPI";
+        serial::remove_session(target);
+        serial::set_print_mode(target, PrintMode::Hex);
+        mcu.device.start();
+        mcu.device.poke_reg(0x24, (1 << 3) | (1 << 5) | (1 << 2));
+        mcu.device.poke_reg(0x4C, 0x50);
+        mcu.device.poke_reg(0x4E, 0xA5);
+        for _ in 0..200 {
+            let mosi = mcu
+                .device
+                .gpio_pins()
+                .find(|pin| pin.name.ends_with("PORTB3"))
+                .unwrap()
+                .out_state;
+            mcu.device.set_pin_input("spi-log-target-PORTB4", mosi);
+            mcu.device.advance();
+            if mcu.device.ram(0x4D) & 0x80 != 0 {
+                break;
+            }
+        }
+        assert_ne!(mcu.device.ram(0x4D) & 0x80, 0);
+        mcu.flush_periph_logs();
+        assert_eq!(serial::out_text(target), "A5 ");
+        assert_eq!(serial::in_text(target), "A5 ");
+        assert!(serial::out_text("spi-log-original:SPI").is_empty());
+        mcu.flush_periph_logs();
+        assert_eq!(serial::out_text(target), "A5 ");
+        serial::remove_session(target);
+    }
+
+    #[test]
+    fn usart_monitor_input_reaches_only_the_named_mcu() {
+        let _guard = serial::test_lock();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("components")
+            .join("AVR")
+            .join("AVR")
+            .join("mega328.mcu");
+        let desc = cs_mcu::parse_mcu_file(&path).unwrap();
+        let mut first =
+            McuComp::from_device(Device::from_desc("usart-target-a", desc.clone()).unwrap());
+        let mut second = McuComp::from_device(Device::from_desc("usart-target-b", desc).unwrap());
+        for mcu in [&mut first, &mut second] {
+            mcu.device.start();
+            mcu.device.poke_reg(0xC2, 0x06);
+            mcu.device.poke_reg(0xC1, 0x10);
+            serial::remove_session(&format!("{}:USART0", mcu.device.id));
+        }
+        serial::send_text("usart-target-b:USART0", "Z");
+        first.drain_host_serial();
+        assert_eq!(first.device.ram(0xC0) & 0x80, 0);
+        second.drain_host_serial();
+        assert_eq!(second.device.cpu_read_reg(0xC6), b'Z');
+        assert_eq!(serial::in_text("usart-target-b:USART0"), "Z");
+        assert!(serial::in_text("usart-target-a:USART0").is_empty());
+        for id in ["usart-target-a", "usart-target-b"] {
+            serial::remove_session(&format!("{id}:USART0"));
+            serial::remove_session(id);
+        }
     }
 
     #[test]

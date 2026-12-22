@@ -3,34 +3,55 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cs_engine::canvas::events::{BUTTON_LEFT, KEY_ESCAPE, MOD_SHIFT};
 use cs_engine::canvas::scene::{HitTarget, Part};
 use cs_engine::canvas::vello_draw::{self, color_of};
-use cs_engine::canvas::{Canvas, CursorKind, Palette, Point, VelloGpu};
+use cs_engine::canvas::{Canvas, CursorKind, Item, Palette, Point, PropRow, VelloGpu};
 use cs_engine::i18n;
 use cs_engine::logging::{self, LogEntry};
 use cs_engine::memdata::{self, MEMORY_ROW_BYTES};
+use cs_engine::subcircuit;
 use cs_engine::theme::{ColorId, ColorTheme};
 use eframe::egui::{self, TextureId};
 use eframe::egui_wgpu::RenderState;
+use rfd::FileDialog;
 use vello::wgpu::{
     DownlevelFlags, Extent3d, FilterMode, Texture, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
 };
 use vello::{AaConfig, RenderParams, Scene};
 
+mod circuit_settings;
+mod component_library;
+mod peripheral_monitor;
 mod simulation;
+mod simulation_info;
 
+use circuit_settings::CircuitSettings;
+use component_library::ComponentLibrary;
+use peripheral_monitor::{MonitorPort, PeripheralMonitors};
 use simulation::{
     Event as SimulationEvent, Frame as SimulationFrame, Key as SimulationKey, Pointer,
     RegisterSnapshot, RegisterValue, View, Worker,
 };
+use simulation_info::SimulationInfo;
 
 const MAX_SIMULATION_LOG_ENTRIES: usize = 1_000;
 const REGISTER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+fn window_moved_without_input(
+    previous: Option<egui::Rect>,
+    current: Option<egui::Rect>,
+    no_input: bool,
+) -> bool {
+    no_input
+        && previous
+            .zip(current)
+            .is_some_and(|(old, new)| old.min != new.min && old.size() == new.size())
+}
 
 fn append_simulation_log(
     log: &mut VecDeque<LogEntry>,
@@ -61,7 +82,14 @@ struct KeyboardInput {
 #[derive(Default)]
 struct PropertyEditor {
     uid: String,
-    drafts: HashMap<&'static str, String>,
+    drafts: HashMap<String, String>,
+    label_draft: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct ImportDialog {
+    path: PathBuf,
     error: Option<String>,
 }
 
@@ -76,12 +104,59 @@ struct EditorPointer {
 #[derive(Clone, Copy)]
 enum EditorTarget {
     Component { interacting: bool },
+    Label,
     Wire,
     Band,
     Draft,
 }
 
+#[derive(Clone, Copy)]
+enum McuFileAction {
+    LoadFirmware,
+    ReloadFirmware,
+    LoadEeprom,
+    SaveEeprom,
+}
+
+impl McuFileAction {
+    fn title(self) -> &'static str {
+        match self {
+            Self::LoadFirmware => "Load Firmware",
+            Self::ReloadFirmware => "Reload Firmware",
+            Self::LoadEeprom => "Load EEPROM data from file",
+            Self::SaveEeprom => "Save EEPROM data to file",
+        }
+    }
+}
+
+struct McuFileDialog {
+    uid: String,
+    action: McuFileAction,
+    path: PathBuf,
+    error: Option<String>,
+}
+
+fn main_mcu_uid(canvas: &Canvas) -> Option<&str> {
+    canvas
+        .active_device_id()
+        .filter(|uid| {
+            canvas
+                .scene()
+                .item_by_id(uid)
+                .is_some_and(|item| matches!(item.kind, Part::Mcu(_)))
+        })
+        .or_else(|| {
+            canvas
+                .scene()
+                .items()
+                .iter()
+                .find(|item| matches!(item.kind, Part::Mcu(_)))
+                .map(|item| item.id.as_str())
+        })
+}
+
 enum PendingAction {
+    New,
     Open(PathBuf),
     Close,
 }
@@ -323,12 +398,15 @@ struct Viewer {
     render_state: RenderState,
     scene: Scene,
     target: Option<Target>,
+    cached_canvas: Option<(View, Option<u64>)>,
+    last_window_rect: Option<egui::Rect>,
     fit_on_first_frame: bool,
-    path_input: String,
     open_error: Option<String>,
     source: Option<String>,
     simulation: Option<Worker>,
+    simulation_info: SimulationInfo,
     simulation_frame: Option<SimulationFrame>,
+    simulation_frame_revision: u64,
     simulation_error: Option<String>,
     simulation_started: bool,
     simulation_paused: bool,
@@ -342,19 +420,27 @@ struct Viewer {
     show_registers: bool,
     show_properties: bool,
     property_editor: PropertyEditor,
+    show_circuit_settings: bool,
+    circuit_settings: CircuitSettings,
     clipboard_text: Option<String>,
-    editor_error: Option<&'static str>,
+    editor_error: Option<String>,
+    mcu_file_dialog: Option<McuFileDialog>,
+    import_dialog: Option<ImportDialog>,
+    component_library: ComponentLibrary,
+    peripheral_monitors: PeripheralMonitors,
     document_modified: bool,
     pending_action: Option<PendingAction>,
     allow_close: bool,
     save_error: Option<String>,
-    save_as_path: Option<String>,
+    image_export_error: Option<String>,
     register_snapshot: Option<RegisterSnapshot>,
+    monitor_uid: Option<String>,
     registers_received: bool,
     register_request_pending: bool,
     last_register_request: Option<Instant>,
     register_filter: String,
     watched_registers: Vec<WatchedRegister>,
+    watched_mcu_uid: Option<String>,
     monitor_tab: MonitorTab,
     monitor_byte_pc: bool,
     monitor_follow_pc: bool,
@@ -382,11 +468,14 @@ impl Viewer {
             render_state.queue.clone(),
             render_state.adapter.get_info(),
         )?;
-        let path_input = canvas.file_path().unwrap_or_default().to_owned();
         let document_modified = canvas.is_modified();
-        if !path_input.is_empty() {
-            logging::log_sim(format!("Circuit loaded: {path_input}"));
+        if let Some(path) = canvas.file_path() {
+            logging::log_sim(format!("Circuit loaded: {path}"));
         }
+        let mut peripheral_monitors = PeripheralMonitors::default();
+        peripheral_monitors.prepare_run(&canvas);
+        let mut component_library = ComponentLibrary::default();
+        component_library.sync(&canvas);
         Ok(Self {
             canvas,
             palette: Palette::light(),
@@ -394,12 +483,15 @@ impl Viewer {
             render_state,
             scene: Scene::new(),
             target: None,
+            cached_canvas: None,
+            last_window_rect: None,
             fit_on_first_frame: fit,
-            path_input,
             open_error: None,
             source,
             simulation: None,
+            simulation_info: SimulationInfo::default(),
             simulation_frame: None,
+            simulation_frame_revision: 0,
             simulation_error: None,
             simulation_started: false,
             simulation_paused: false,
@@ -413,19 +505,27 @@ impl Viewer {
             show_registers: false,
             show_properties: false,
             property_editor: PropertyEditor::default(),
+            show_circuit_settings: false,
+            circuit_settings: CircuitSettings::default(),
             clipboard_text: None,
             editor_error: None,
+            mcu_file_dialog: None,
+            import_dialog: None,
+            component_library,
+            peripheral_monitors,
             document_modified,
             pending_action: None,
             allow_close: false,
             save_error: None,
-            save_as_path: None,
+            image_export_error: None,
             register_snapshot: None,
+            monitor_uid: None,
             registers_received: false,
             register_request_pending: false,
             last_register_request: None,
             register_filter: String::new(),
             watched_registers: Vec::new(),
+            watched_mcu_uid: None,
             monitor_tab: MonitorTab::default(),
             monitor_byte_pc: false,
             monitor_follow_pc: false,
@@ -435,16 +535,7 @@ impl Viewer {
     fn open_file(&mut self, path: &Path) {
         match load_circuit(&mut self.canvas, path) {
             Ok(source) => {
-                self.show_properties = false;
-                self.property_editor = PropertyEditor::default();
-                self.clipboard_text = None;
-                self.editor_error = None;
-                self.document_modified = false;
-                self.watched_registers.clear();
-                self.source = Some(source);
-                self.path_input = path.to_string_lossy().into_owned();
-                self.open_error = None;
-                self.save_error = None;
+                self.reset_document_state(source);
                 self.fit_on_first_frame = true;
                 logging::log_sim(format!("Circuit loaded: {}", path.display()));
             }
@@ -452,15 +543,114 @@ impl Viewer {
         }
     }
 
+    fn reset_document_state(&mut self, source: String) {
+        self.cached_canvas = None;
+        self.circuit_settings.finish(&mut self.canvas);
+        self.show_circuit_settings = false;
+        self.component_library.sync(&self.canvas);
+        self.peripheral_monitors.close_all();
+        self.peripheral_monitors.prepare_run(&self.canvas);
+        self.canvas.set_active_device_id(None);
+        self.show_properties = false;
+        self.property_editor = PropertyEditor::default();
+        self.clipboard_text = None;
+        self.editor_error = None;
+        self.document_modified = false;
+        self.watched_registers.clear();
+        self.watched_mcu_uid = None;
+        self.monitor_uid = None;
+        self.register_snapshot = None;
+        self.registers_received = false;
+        self.source = Some(source);
+        self.open_error = None;
+        self.save_error = None;
+        self.image_export_error = None;
+    }
+
+    fn new_circuit(&mut self) {
+        let show_grid = self.canvas.show_grid();
+        self.canvas = Canvas::empty();
+        self.canvas.set_show_grid(show_grid);
+        self.reset_document_state(self.canvas.to_circ1());
+        self.fit_on_first_frame = false;
+    }
+
+    fn request_new(&mut self) {
+        self.request_replacement(PendingAction::New);
+    }
+
     fn request_open(&mut self, path: PathBuf) {
+        self.request_replacement(PendingAction::Open(path));
+    }
+
+    fn request_replacement(&mut self, action: PendingAction) {
+        if self.import_dialog.is_some() {
+            return;
+        }
+        self.component_library.cancel();
+        self.circuit_settings.finish(&mut self.canvas);
+        self.mcu_file_dialog = None;
         self.finish_editor_pointer();
-        if self.simulation.is_some() {
-            self.pending_action = Some(PendingAction::Open(path));
-            self.stop_simulation();
-        } else if self.canvas.is_modified() {
-            self.pending_action = Some(PendingAction::Open(path));
+        if self.simulation.is_some() || self.canvas.is_modified() {
+            self.pending_action = Some(action);
+            if self.simulation.is_some() {
+                self.stop_simulation();
+            }
         } else {
-            self.open_file(&path);
+            match action {
+                PendingAction::New => self.new_circuit(),
+                PendingAction::Open(path) => self.open_file(&path),
+                PendingAction::Close => unreachable!("close uses the window-close guard"),
+            }
+        }
+    }
+
+    fn choose_circuit(&mut self) {
+        if let Some(path) = FileDialog::new()
+            .add_filter("Circuit", &["circ1", "sim1", "sim2"])
+            .pick_file()
+        {
+            self.request_open(path);
+        }
+    }
+
+    fn file_action(&mut self, action: FileAction, ctx: &egui::Context) {
+        match action {
+            FileAction::New => self.request_new(),
+            FileAction::Open => self.choose_circuit(),
+            FileAction::Save => self.save_or_save_as(ctx),
+            FileAction::SaveAs => self.begin_save_as(ctx),
+        }
+    }
+
+    fn save_or_save_as(&mut self, ctx: &egui::Context) {
+        if self.canvas.file_path().is_none() {
+            self.begin_save_as(ctx);
+        } else {
+            self.save_error = self.save_circuit().err();
+        }
+    }
+
+    fn choose_image_export(&mut self) {
+        let suggested = self.canvas.file_path().map_or_else(
+            || PathBuf::from("circuit.png"),
+            |path| Path::new(path).with_extension("png"),
+        );
+        let mut picker = FileDialog::new()
+            .set_title("Save Circuit as Image")
+            .add_filter("PNG image", &["png"])
+            .add_filter("JPEG image", &["jpg", "jpeg"])
+            .add_filter("BMP image", &["bmp"])
+            .add_filter("SVG image", &["svg"]);
+        if let Some(parent) = suggested.parent().filter(|p| !p.as_os_str().is_empty()) {
+            picker = picker.set_directory(parent);
+        }
+        if let Some(name) = suggested.file_name().and_then(|name| name.to_str()) {
+            picker = picker.set_file_name(name);
+        }
+        if let Some(path) = picker.save_file() {
+            self.image_export_error =
+                export_circuit_image(&self.canvas, &self.palette, &path).err();
         }
     }
 
@@ -473,26 +663,52 @@ impl Viewer {
     }
 
     fn save_circuit_as(&mut self, path: &Path) -> Result<(), String> {
-        let current = PathBuf::from(self.canvas.file_path().ok_or("No circuit file is open")?);
+        let current = self.canvas.file_path().map(PathBuf::from);
         let source = self.source.as_mut().ok_or("No circuit source is open")?;
-        save_circuit_as(&mut self.canvas, source, &current, path)?;
-        self.path_input = path.to_string_lossy().into_owned();
+        save_circuit_as(&mut self.canvas, source, current.as_deref(), path)?;
         self.document_modified = false;
+        if let Err(error) = self.component_library.refresh(&mut self.canvas) {
+            self.component_library.error = Some(error);
+        }
         Ok(())
     }
 
-    fn begin_save_as(&mut self) {
-        if let Some(path) = self.canvas.file_path() {
+    fn begin_save_as(&mut self, ctx: &egui::Context) {
+        let suggested = if let Some(path) = self.canvas.file_path() {
             let path = Path::new(path);
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let suggested = path.with_file_name(format!("{stem}-edited.circ1"));
-            self.save_as_path = Some(suggested.to_string_lossy().into_owned());
-            self.save_error = None;
+            let mut name = path.file_stem().unwrap_or_default().to_os_string();
+            name.push("-edited.circ1");
+            path.with_file_name(name)
+        } else {
+            PathBuf::from("untitled.circ1")
+        };
+        self.save_error = None;
+        let mut picker = FileDialog::new().add_filter("Circuit", &["circ1", "sim1"]);
+        if let Some(parent) = suggested.parent().filter(|p| !p.as_os_str().is_empty()) {
+            picker = picker.set_directory(parent);
+        }
+        if let Some(name) = suggested.file_name().and_then(|name| name.to_str()) {
+            picker = picker.set_file_name(name);
+        }
+        self.finish_save_as(ctx, picker.save_file());
+    }
+
+    fn finish_save_as(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let Some(path) = path else {
+            return;
+        };
+        match self.save_circuit_as(&path) {
+            Ok(()) => {
+                self.save_error = None;
+                self.finish_pending_action(ctx);
+            }
+            Err(error) => self.save_error = Some(error),
         }
     }
 
     fn finish_pending_action(&mut self, ctx: &egui::Context) {
         match self.pending_action.take() {
+            Some(PendingAction::New) => self.new_circuit(),
             Some(PendingAction::Open(path)) => self.open_file(&path),
             Some(PendingAction::Close) => {
                 self.allow_close = true;
@@ -504,6 +720,8 @@ impl Viewer {
 
     fn guard_window_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
+            self.circuit_settings.finish(&mut self.canvas);
+            self.import_dialog = None;
             self.finish_editor_pointer();
             if self.simulation.is_some() || self.canvas.is_modified() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -519,18 +737,51 @@ impl Viewer {
         }
     }
 
+    fn clear_monitor_data(&mut self) {
+        self.register_snapshot = None;
+        self.registers_received = false;
+        self.last_register_request = None;
+        self.watched_registers.clear();
+        self.watched_mcu_uid = None;
+        self.register_filter.clear();
+    }
+
+    fn open_mcu_monitor(&mut self, uid: Option<String>) {
+        let previous = self
+            .monitor_uid
+            .as_deref()
+            .or_else(|| main_mcu_uid(&self.canvas));
+        let target = uid.as_deref().or_else(|| main_mcu_uid(&self.canvas));
+        if previous != target {
+            self.clear_monitor_data();
+        }
+        self.monitor_uid = uid;
+        self.show_registers = true;
+    }
+
     fn start_simulation(&mut self, ctx: &egui::Context) {
+        self.circuit_settings.finish(&mut self.canvas);
+        self.component_library.cancel();
+        self.mcu_file_dialog = None;
         self.finish_editor_pointer();
-        let (Some(source), Some(path)) = (&self.source, self.canvas.file_path()) else {
+        let Some(source) = &self.source else {
             self.simulation_error = Some("Open a circuit before starting simulation".into());
             return;
         };
         let source = simulation_source(&self.canvas, source);
-        match Worker::start(source, path.to_owned(), ctx.clone()) {
+        let path = self.canvas.file_path().unwrap_or_default();
+        let main_mcu = main_mcu_uid(&self.canvas).map(str::to_owned);
+        self.peripheral_monitors.prepare_run(&self.canvas);
+        let search = self.canvas.subc_search();
+        match Worker::start_with_search(source, path.to_owned(), ctx.clone(), main_mcu, search) {
             Ok(worker) => {
+                self.simulation_info.reset_gui_load();
+                self.simulation_error = worker
+                    .set_current_speed(self.simulation_info.current_speed)
+                    .err();
                 self.simulation = Some(worker);
                 self.show_properties = false;
-                self.simulation_error = None;
+                self.show_circuit_settings = false;
                 self.simulation_frame = None;
                 self.simulation_started = false;
                 self.simulation_paused = false;
@@ -561,6 +812,19 @@ impl Viewer {
         self.registers_received = false;
         self.register_request_pending = false;
         self.last_register_request = None;
+    }
+
+    fn toggle_simulation_pause(&mut self) {
+        if let Some(worker) = &self.simulation {
+            let result = if self.simulation_paused {
+                worker.resume()
+            } else {
+                worker.pause()
+            };
+            if let Err(error) = result {
+                self.simulation_error = Some(error);
+            }
+        }
     }
 
     fn collect_simulation_log(&mut self) {
@@ -596,9 +860,30 @@ impl Viewer {
                     self.simulation_paused = false;
                 }
                 SimulationEvent::Paused => self.simulation_paused = true,
-                SimulationEvent::Registers(snapshot) => {
+                SimulationEvent::SerialPort {
+                    uid,
+                    open,
+                    operation,
+                    error,
+                } => {
+                    self.peripheral_monitors
+                        .serial_status(&uid, open, operation, error);
+                }
+                SimulationEvent::Registers { uid, snapshot } => {
                     self.register_request_pending = false;
-                    if !worker.is_stopping() && !self.simulation_stopped {
+                    let target = self
+                        .monitor_uid
+                        .as_deref()
+                        .or_else(|| main_mcu_uid(&self.canvas));
+                    if !worker.is_stopping() && !self.simulation_stopped && uid.as_deref() == target
+                    {
+                        if let Some(snapshot) = &snapshot
+                            && self.watched_mcu_uid.as_deref() != Some(snapshot.id.as_str())
+                        {
+                            self.watched_registers.clear();
+                            self.register_filter.clear();
+                            self.watched_mcu_uid = Some(snapshot.id.clone());
+                        }
                         self.register_snapshot = snapshot;
                         self.registers_received = true;
                     }
@@ -617,7 +902,10 @@ impl Viewer {
         }
         if !worker.is_stopping() && !self.simulation_stopped {
             match worker.take_frame() {
-                Ok(Some(frame)) => self.simulation_frame = Some(frame),
+                Ok(Some(frame)) => {
+                    self.simulation_frame_revision = self.simulation_frame_revision.wrapping_add(1);
+                    self.simulation_frame = Some(frame);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     self.simulation_error = Some(error);
@@ -655,11 +943,128 @@ impl Viewer {
         }
     }
 
+    fn show_mcu_file_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.mcu_file_dialog.take() else {
+            return;
+        };
+        if self.simulation.is_some() {
+            return;
+        }
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("mcu_file")).show(ctx, |ui| {
+            ui.heading(dialog.action.title());
+            ui.label(&dialog.uid);
+            ui.label(match dialog.action {
+                McuFileAction::LoadFirmware | McuFileAction::ReloadFirmware => {
+                    "Choose a firmware file."
+                }
+                McuFileAction::LoadEeprom => "Choose a .data, Intel HEX or binary file.",
+                McuFileAction::SaveEeprom => {
+                    "Choose a new .data or .bin file. Existing files are not overwritten."
+                }
+            });
+            ui.label(dialog.path.display().to_string());
+            if ui.button("Choose file...").clicked() {
+                let picker = FileDialog::new().set_title(dialog.action.title());
+                let selected = match dialog.action {
+                    McuFileAction::LoadFirmware | McuFileAction::ReloadFirmware => picker
+                        .add_filter("Firmware", &["hex", "elf", "bin"])
+                        .pick_file(),
+                    McuFileAction::LoadEeprom => picker
+                        .add_filter("EEPROM", &["data", "hex", "bin"])
+                        .pick_file(),
+                    McuFileAction::SaveEeprom => {
+                        picker.add_filter("EEPROM", &["data", "bin"]).save_file()
+                    }
+                };
+                if let Some(path) = selected {
+                    dialog.path = path;
+                    dialog.error = None;
+                }
+            }
+            if let Some(error) = &dialog.error {
+                ui.label(format!("Error: {error}"));
+            }
+            ui.horizontal(|ui| {
+                apply = ui.button("Apply").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            return;
+        }
+        if apply {
+            match apply_mcu_file_action(&mut self.canvas, &dialog.uid, dialog.action, &dialog.path)
+            {
+                Ok(changed) => {
+                    if changed {
+                        self.document_modified = self.canvas.is_modified();
+                        self.property_editor = PropertyEditor::default();
+                    }
+                    return;
+                }
+                Err(error) => dialog.error = Some(error),
+            }
+        }
+        self.mcu_file_dialog = Some(dialog);
+    }
+
+    fn show_import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.import_dialog.take() else {
+            return;
+        };
+        let mut import = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("import_circuit")).show(ctx, |ui| {
+            ui.heading("Import circuit");
+            ui.label("Choose a .circ1, .sim1 or .sim2 file.");
+            ui.label(dialog.path.display().to_string());
+            if ui.button("Choose file...").clicked() {
+                if let Some(path) = FileDialog::new()
+                    .add_filter("Circuit", &["circ1", "sim1", "sim2"])
+                    .pick_file()
+                {
+                    dialog.path = path;
+                    dialog.error = None;
+                }
+            }
+            if let Some(error) = &dialog.error {
+                ui.label(format!("Import error: {error}"));
+            }
+            ui.horizontal(|ui| {
+                import = ui.button("Import").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            return;
+        }
+        if import {
+            if self.simulation.is_some() {
+                dialog.error = Some("Stop simulation before importing.".into());
+            } else if dialog.path.as_os_str().is_empty() {
+                dialog.error = Some("Choose a circuit file.".into());
+            } else {
+                match self.canvas.import_circuit_path(&dialog.path) {
+                    Ok(_) => {
+                        self.document_modified = self.canvas.is_modified();
+                        self.show_properties = false;
+                        self.property_editor = PropertyEditor::default();
+                        return;
+                    }
+                    Err(error) => dialog.error = Some(error.to_string()),
+                }
+            }
+        }
+        self.import_dialog = Some(dialog);
+    }
+
     fn show_save_dialogs(&mut self, ctx: &egui::Context) {
         if self.simulation.is_some() {
             return;
         }
-        if self.pending_action.is_some() && self.save_as_path.is_none() {
+        if self.pending_action.is_some() {
             let mut save = false;
             let mut save_as = false;
             let mut discard = false;
@@ -681,53 +1086,25 @@ impl Viewer {
                 });
             });
             if save {
-                match self.save_circuit() {
-                    Ok(()) => {
-                        self.save_error = None;
-                        self.finish_pending_action(ctx);
+                if self.canvas.file_path().is_none() {
+                    self.begin_save_as(ctx);
+                } else {
+                    match self.save_circuit() {
+                        Ok(()) => {
+                            self.save_error = None;
+                            self.finish_pending_action(ctx);
+                        }
+                        Err(error) => self.save_error = Some(error),
                     }
-                    Err(error) => self.save_error = Some(error),
                 }
             } else if save_as {
-                self.begin_save_as();
+                self.begin_save_as(ctx);
             } else if discard {
                 self.save_error = None;
                 self.finish_pending_action(ctx);
             } else if cancel {
                 self.pending_action = None;
                 self.save_error = None;
-            }
-        }
-        if let Some(mut path) = self.save_as_path.take() {
-            let mut save = false;
-            let mut cancel = false;
-            egui::Modal::new(egui::Id::new("save_circuit_as")).show(ctx, |ui| {
-                ui.heading("Save circuit as");
-                ui.label("Choose a new .circ1 or .sim1 file in the same folder.");
-                ui.text_edit_singleline(&mut path);
-                if let Some(error) = &self.save_error {
-                    ui.label(format!("Save error: {error}"));
-                }
-                ui.horizontal(|ui| {
-                    save = ui.button("Save").clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
-            if save {
-                match self.save_circuit_as(Path::new(&path)) {
-                    Ok(()) => {
-                        self.save_error = None;
-                        self.finish_pending_action(ctx);
-                    }
-                    Err(error) => {
-                        self.save_error = Some(error);
-                        self.save_as_path = Some(path);
-                    }
-                }
-            } else if cancel {
-                self.save_error = None;
-            } else {
-                self.save_as_path = Some(path);
             }
         }
     }
@@ -738,12 +1115,39 @@ impl Viewer {
         height: u32,
         dpr: f64,
         simulation_view: Option<View>,
+        preview: Option<&Item>,
+        window_move_only: bool,
     ) -> Result<TextureId, String> {
         let max_dim = self.gpu.device().limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(format!(
                 "Unsupported canvas texture size: {width} x {height}"
             ));
+        }
+        let cache_key = simulation_view.and_then(|view| {
+            if preview.is_some() {
+                None
+            } else if self.simulation.is_none() {
+                Some((view, None))
+            } else {
+                self.simulation_frame
+                    .as_ref()
+                    .filter(|frame| frame.view == view)
+                    .map(|_| (view, Some(self.simulation_frame_revision)))
+            }
+        });
+        if window_move_only
+            && self.editor_pointer.is_none()
+            && !self.canvas.scene().drawing()
+            && (self.simulation.is_some() || self.canvas.peek_dirty().is_empty())
+            && cache_key.is_some()
+            && self.cached_canvas == cache_key
+        {
+            if let Some(target) = &self.target {
+                if target.width == width && target.height == height {
+                    return Ok(target.id);
+                }
+            }
         }
         if self
             .target
@@ -814,6 +1218,17 @@ impl Viewer {
                 height,
                 dpr,
             );
+            if let Some(item) = preview {
+                vello_draw::append_placement_preview(
+                    &mut self.scene,
+                    &self.canvas,
+                    &self.palette,
+                    item,
+                    width,
+                    height,
+                    dpr,
+                );
+            }
             &self.scene
         };
         let params = RenderParams {
@@ -824,6 +1239,10 @@ impl Viewer {
         };
         self.gpu
             .render_to_texture(scene, &target.storage_view, &params)?;
+        self.cached_canvas = cache_key;
+        if self.simulation.is_none() {
+            self.canvas.take_dirty();
+        }
         Ok(target.id)
     }
 }
@@ -871,10 +1290,27 @@ fn load_circuit(canvas: &mut Canvas, path: &Path) -> Result<String, String> {
     }
     let src = fs::read_to_string(path)
         .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    canvas
+    let catalog = component_library::circuit_catalog(Some(path_text), canvas.project_dir())?;
+    let mut loaded = canvas.clone();
+    loaded.set_catalog(catalog);
+    loaded
         .load_circ1(&src, Some(path_text.to_owned()))
         .map_err(|error| format!("Cannot load {}: {error}", path.display()))?;
+    *canvas = loaded;
     Ok(src)
+}
+
+fn export_circuit_image(canvas: &Canvas, palette: &Palette, path: &Path) -> Result<(), String> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if !["png", "jpg", "jpeg", "bmp", "svg"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        return Err("Use a .png, .jpg, .jpeg, .bmp or .svg file name".into());
+    }
+    canvas
+        .save_image(path, palette)
+        .map_err(|error| format!("Cannot export {}: {error}", path.display()))
 }
 
 fn save_circuit(canvas: &mut Canvas, source: &mut String, path: &Path) -> Result<(), String> {
@@ -905,7 +1341,7 @@ fn save_circuit(canvas: &mut Canvas, source: &mut String, path: &Path) -> Result
 fn save_circuit_as(
     canvas: &mut Canvas,
     source: &mut String,
-    current: &Path,
+    current: Option<&Path>,
     path: &Path,
 ) -> Result<(), String> {
     fn parent(path: &Path) -> &Path {
@@ -918,12 +1354,14 @@ fn save_circuit_as(
     if !extension.eq_ignore_ascii_case("circ1") && !extension.eq_ignore_ascii_case("sim1") {
         return Err("The new circuit must use a .circ1 or .sim1 extension".into());
     }
-    let old_dir = fs::canonicalize(parent(current))
-        .map_err(|error| format!("Cannot access the original circuit folder: {error}"))?;
-    let new_dir = fs::canonicalize(parent(path))
-        .map_err(|error| format!("Cannot access the destination folder: {error}"))?;
-    if old_dir != new_dir {
-        return Err("Save the copy in the same folder to preserve relative file paths".into());
+    if let Some(current) = current {
+        let old_dir = fs::canonicalize(parent(current))
+            .map_err(|error| format!("Cannot access the original circuit folder: {error}"))?;
+        let new_dir = fs::canonicalize(parent(path))
+            .map_err(|error| format!("Cannot access the destination folder: {error}"))?;
+        if old_dir != new_dir {
+            return Err("Save the copy in the same folder to preserve relative file paths".into());
+        }
     }
     let updated = canvas.to_circ1();
     let mut file = fs::OpenOptions::new()
@@ -941,6 +1379,80 @@ fn save_circuit_as(
     canvas.mark_saved();
     *source = updated;
     Ok(())
+}
+
+fn apply_mcu_file_action(
+    canvas: &mut Canvas,
+    uid: &str,
+    action: McuFileAction,
+    path: &Path,
+) -> Result<bool, String> {
+    let item = canvas
+        .scene()
+        .item_by_id(uid)
+        .ok_or_else(|| format!("MCU '{uid}' no longer exists"))?;
+    let Part::Mcu(mcu) = &item.kind else {
+        return Err(format!("Component '{uid}' is not an MCU"));
+    };
+    if path.as_os_str().is_empty() {
+        return Err("Choose a file".into());
+    }
+    let path_buf = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canvas
+            .file_path()
+            .and_then(|path| Path::new(path).parent())
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    };
+    match action {
+        McuFileAction::LoadFirmware | McuFileAction::ReloadFirmware => {
+            if !path_buf.is_file() {
+                return Err(format!("Firmware file not found: {}", path_buf.display()));
+            }
+            let path_text = path_buf
+                .to_str()
+                .ok_or("Firmware path is not valid Unicode")?;
+            if !canvas.load_firmware_path(uid, path_text).items {
+                return Err(format!(
+                    "Cannot load firmware into '{uid}': {}. See Console for details.",
+                    path_buf.display()
+                ));
+            }
+            Ok(true)
+        }
+        McuFileAction::LoadEeprom => {
+            if mcu.mcu.device.eeprom().is_empty() {
+                return Err(format!("MCU '{uid}' has no EEPROM"));
+            }
+            let path_text = path_buf
+                .to_str()
+                .ok_or("EEPROM path is not valid Unicode")?;
+            if !canvas.load_eeprom_file(uid, path_text).history {
+                return Err(format!(
+                    "Cannot load EEPROM for '{uid}': {}. See Console for details.",
+                    path_buf.display()
+                ));
+            }
+            Ok(true)
+        }
+        McuFileAction::SaveEeprom => {
+            let data = mcu.mcu.device.eeprom();
+            if data.is_empty() {
+                return Err(format!("MCU '{uid}' has no EEPROM"));
+            }
+            let extension = path_buf
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("");
+            if !extension.eq_ignore_ascii_case("data") && !extension.eq_ignore_ascii_case("bin") {
+                return Err("Use a .data or .bin file name for EEPROM export".into());
+            }
+            memdata::save_bytes_new(&path_buf, data)?;
+            Ok(false)
+        }
+    }
 }
 
 fn dropped_path(files: &[egui::DroppedFile]) -> Result<Option<&Path>, &'static str> {
@@ -1011,6 +1523,33 @@ fn select_on_click(canvas: &mut Canvas, response: &egui::Response, enabled: bool
     }
 }
 
+fn serial_monitor_on_click(
+    canvas: &Canvas,
+    response: &egui::Response,
+    enabled: bool,
+) -> Option<MonitorPort> {
+    if !enabled || !response.clicked_by(egui::PointerButton::Primary) {
+        return None;
+    }
+    let local = response.interact_pointer_pos()? - response.rect.min;
+    let scene = canvas
+        .viewport()
+        .map_to_circuit(Point::new(f64::from(local.x), f64::from(local.y)));
+    let HitTarget::Body { index } = canvas.scene().hit_top(scene)? else {
+        return None;
+    };
+    let item = &canvas.scene().items()[index];
+    if matches!(item.kind, Part::SerialTerm(_) | Part::SerialPort(_))
+        && item.kind.hit_interactive(item.map_scene(scene))
+    {
+        peripheral_monitor::ports_for(canvas, &item.id)
+            .into_iter()
+            .next()
+    } else {
+        None
+    }
+}
+
 fn finish_editor_pointer(canvas: &mut Canvas, pointer: &mut Option<EditorPointer>) -> bool {
     if canvas.scene().drawing() {
         *pointer = None;
@@ -1038,6 +1577,7 @@ fn finish_editor_pointer(canvas: &mut Canvas, pointer: &mut Option<EditorPointer
 fn begin_editor_drag(canvas: &mut Canvas, pointer: &EditorPointer) -> bool {
     match pointer.target {
         EditorTarget::Component { .. } => canvas.begin_component_move(pointer.scene),
+        EditorTarget::Label => canvas.begin_label_move(pointer.scene),
         EditorTarget::Wire => {
             let Some(HitTarget::Wire { index, .. }) = canvas.scene().hit_top(pointer.scene) else {
                 return false;
@@ -1125,6 +1665,7 @@ fn editor_pointer_input(
                             Some(HitTarget::Body { .. }) => Some(EditorTarget::Component {
                                 interacting: canvas.mouse_press_interactive(scene),
                             }),
+                            Some(HitTarget::Label { .. }) => Some(EditorTarget::Label),
                             Some(HitTarget::Wire { .. }) => Some(EditorTarget::Wire),
                             None => {
                                 request_focus = true;
@@ -1159,9 +1700,10 @@ fn editor_pointer_input(
                     }
                     if state.moving {
                         canvas.mouse_move(state.last.x, state.last.y, BUTTON_LEFT, 0);
-                        if matches!(state.target, EditorTarget::Band) {
+                        if matches!(state.target, EditorTarget::Band | EditorTarget::Label) {
                             consumed = true;
-                        } else {
+                        }
+                        if !matches!(state.target, EditorTarget::Band) {
                             changed = true;
                         }
                     }
@@ -1209,9 +1751,10 @@ fn editor_pointer_input(
                             f64::from(local.y),
                             0,
                         );
-                        if matches!(state.target, EditorTarget::Band) {
+                        if matches!(state.target, EditorTarget::Band | EditorTarget::Label) {
                             consumed = true;
-                        } else {
+                        }
+                        if !matches!(state.target, EditorTarget::Band) {
                             changed = true;
                         }
                     }
@@ -1263,6 +1806,11 @@ fn editor_pointer_input(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     } else if pointer
         .as_ref()
+        .is_some_and(|state| state.moving && matches!(state.target, EditorTarget::Label))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if pointer
+        .as_ref()
         .is_some_and(|state| state.moving && matches!(state.target, EditorTarget::Wire))
     {
         let icon = match canvas.cursor() {
@@ -1286,6 +1834,7 @@ fn editor_pointer_input(
                     Some(egui::CursorIcon::Crosshair)
                 }
                 Some(HitTarget::Wire { .. }) => Some(egui::CursorIcon::Grab),
+                Some(HitTarget::Label { .. }) => Some(egui::CursorIcon::Grab),
                 _ => None,
             };
             if let Some(icon) = icon {
@@ -1313,14 +1862,16 @@ fn delete_on_key(
     false
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditorCommand {
     Copy,
     Cut,
     Paste,
-    PasteInvalid,
+    RequestPaste,
     Undo,
     Redo,
+    Import,
+    ExportImage,
     Remove,
     Properties,
     RotateCw,
@@ -1330,13 +1881,292 @@ enum EditorCommand {
     MirrorHorizontal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileAction {
+    New,
+    Open,
+    Save,
+    SaveAs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainMenuAction {
+    File(FileAction),
+    Import,
+    ExportImage,
+    Quit,
+    Edit(EditorCommand),
+    SelectAll,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ToggleGrid,
+    ToggleConsole,
+    ToggleMonitor,
+    CircuitSettings,
+    Start,
+    PauseResume,
+    Stop,
+}
+
+#[derive(Default)]
+struct MainMenuState {
+    can_open: bool,
+    can_edit: bool,
+    can_save: bool,
+    has_document: bool,
+    has_selection: bool,
+    has_item: bool,
+    can_undo: bool,
+    can_redo: bool,
+    show_grid: bool,
+    show_console: bool,
+    show_monitor: bool,
+    running: bool,
+    started: bool,
+    paused: bool,
+    stopping: bool,
+}
+
+fn file_shortcut(
+    ctx: &egui::Context,
+    canvas_focused: bool,
+    state: &MainMenuState,
+) -> Option<FileAction> {
+    if (ctx.wants_keyboard_input() && !canvas_focused) || ctx.is_context_menu_open() {
+        return None;
+    }
+    ctx.input(|input| {
+        if !input.focused {
+            return None;
+        }
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.command && !modifiers.alt => match (key, modifiers.shift) {
+                (egui::Key::N, false) if state.can_open => Some(FileAction::New),
+                (egui::Key::O, false) if state.can_open => Some(FileAction::Open),
+                (egui::Key::S, false) if state.can_save => Some(FileAction::Save),
+                (egui::Key::S, true) if state.can_edit && state.has_document => {
+                    Some(FileAction::SaveAs)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    })
+}
+
+fn main_menu(ui: &mut egui::Ui, state: &MainMenuState) -> Option<MainMenuAction> {
+    fn item(
+        ui: &mut egui::Ui,
+        label: &str,
+        shortcut: &str,
+        enabled: bool,
+        action: MainMenuAction,
+        selected: &mut Option<MainMenuAction>,
+    ) {
+        if ui
+            .add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
+            .clicked()
+        {
+            *selected = Some(action);
+            ui.close_menu();
+        }
+    }
+
+    let mut selected = None;
+    egui::menu::bar(ui, |ui| {
+        ui.menu_button("File", |ui| {
+            item(
+                ui,
+                "New Circuit",
+                "Ctrl+N",
+                state.can_open,
+                MainMenuAction::File(FileAction::New),
+                &mut selected,
+            );
+            item(
+                ui,
+                "Open...",
+                "Ctrl+O",
+                state.can_open,
+                MainMenuAction::File(FileAction::Open),
+                &mut selected,
+            );
+            item(
+                ui,
+                "Save",
+                "Ctrl+S",
+                state.can_save,
+                MainMenuAction::File(FileAction::Save),
+                &mut selected,
+            );
+            item(
+                ui,
+                "Save As...",
+                "Ctrl+Shift+S",
+                state.can_edit && state.has_document,
+                MainMenuAction::File(FileAction::SaveAs),
+                &mut selected,
+            );
+            item(
+                ui,
+                "Import Circuit...",
+                "",
+                state.can_edit && state.has_document,
+                MainMenuAction::Import,
+                &mut selected,
+            );
+            item(
+                ui,
+                "Save Circuit as Image...",
+                "",
+                state.can_edit && state.has_document,
+                MainMenuAction::ExportImage,
+                &mut selected,
+            );
+            ui.separator();
+            item(ui, "Quit", "", true, MainMenuAction::Quit, &mut selected);
+        });
+        ui.menu_button("Edit", |ui| {
+            for (label, shortcut, command, enabled) in [
+                ("Undo", "Ctrl+Z", EditorCommand::Undo, state.can_undo),
+                ("Redo", "Ctrl+Y", EditorCommand::Redo, state.can_redo),
+                ("Cut", "Ctrl+X", EditorCommand::Cut, state.has_item),
+                ("Copy", "Ctrl+C", EditorCommand::Copy, state.has_item),
+                ("Paste", "Ctrl+V", EditorCommand::RequestPaste, true),
+                ("Delete", "Del", EditorCommand::Remove, state.has_selection),
+                (
+                    "Rotate CW",
+                    "Ctrl+R",
+                    EditorCommand::RotateCw,
+                    state.has_item,
+                ),
+                (
+                    "Rotate CCW",
+                    "Ctrl+Shift+R",
+                    EditorCommand::RotateCcw,
+                    state.has_item,
+                ),
+                ("Rotate 180", "", EditorCommand::Rotate180, state.has_item),
+                (
+                    "Vertical Mirror",
+                    "Ctrl+L",
+                    EditorCommand::MirrorVertical,
+                    state.has_item,
+                ),
+                (
+                    "Horizontal Mirror",
+                    "Ctrl+Shift+L",
+                    EditorCommand::MirrorHorizontal,
+                    state.has_item,
+                ),
+                (
+                    "Properties...",
+                    "Ctrl+E",
+                    EditorCommand::Properties,
+                    state.has_item,
+                ),
+            ] {
+                item(
+                    ui,
+                    label,
+                    shortcut,
+                    state.can_edit && enabled,
+                    MainMenuAction::Edit(command),
+                    &mut selected,
+                );
+            }
+            item(
+                ui,
+                "Select All",
+                "",
+                state.can_edit && state.has_document,
+                MainMenuAction::SelectAll,
+                &mut selected,
+            );
+        });
+        ui.menu_button("View", |ui| {
+            for (label, action) in [
+                ("Zoom In", MainMenuAction::ZoomIn),
+                ("Zoom Out", MainMenuAction::ZoomOut),
+                ("Zoom to Fit", MainMenuAction::ZoomFit),
+            ] {
+                item(ui, label, "", state.has_document, action, &mut selected);
+            }
+            ui.separator();
+            for (label, checked, action) in [
+                ("Show Grid", state.show_grid, MainMenuAction::ToggleGrid),
+                ("Console", state.show_console, MainMenuAction::ToggleConsole),
+                (
+                    "MCU monitor",
+                    state.show_monitor,
+                    MainMenuAction::ToggleMonitor,
+                ),
+            ] {
+                if ui.selectable_label(checked, label).clicked() {
+                    selected = Some(action);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button("Simulation", |ui| {
+            item(
+                ui,
+                "Circuit Settings...",
+                "",
+                state.can_edit && state.has_document,
+                MainMenuAction::CircuitSettings,
+                &mut selected,
+            );
+            ui.separator();
+            item(
+                ui,
+                "Run",
+                "",
+                !state.running && state.can_edit && state.has_document,
+                MainMenuAction::Start,
+                &mut selected,
+            );
+            item(
+                ui,
+                if state.paused { "Resume" } else { "Pause" },
+                "",
+                state.running && state.started && !state.stopping,
+                MainMenuAction::PauseResume,
+                &mut selected,
+            );
+            item(
+                ui,
+                "Stop",
+                "",
+                state.running && !state.stopping,
+                MainMenuAction::Stop,
+                &mut selected,
+            );
+        });
+    });
+    selected
+}
+
 #[derive(Default)]
 struct EditorCommandResult {
     changed: bool,
     removed: bool,
     properties: bool,
+    import: bool,
+    export_image: bool,
     attempted: bool,
-    error: Option<&'static str>,
+    error: Option<String>,
+    mcu_file: Option<(String, McuFileAction)>,
+    main_mcu: Option<String>,
+    mcu_monitor: Option<String>,
+    peripheral_monitor: Option<MonitorPort>,
 }
 
 fn editor_commands(
@@ -1344,10 +2174,14 @@ fn editor_commands(
     ui: &egui::Ui,
     response: &egui::Response,
     enabled: bool,
+    monitoring_enabled: bool,
     clipboard_text: &mut Option<String>,
+    menu_command: Option<EditorCommand>,
 ) -> EditorCommandResult {
     let paste_position_id = response.id.with("paste_position");
-    if enabled && response.clicked_by(egui::PointerButton::Secondary) {
+    let pending_paste_id = response.id.with("pending_paste");
+    let pass = ui.ctx().cumulative_pass_nr();
+    if (enabled || monitoring_enabled) && response.clicked_by(egui::PointerButton::Secondary) {
         if let Some(pos) = response.interact_pointer_pos() {
             let local = pos - response.rect.min;
             let scene = canvas
@@ -1378,22 +2212,110 @@ fn editor_commands(
 
     let has_item = canvas.scene().items().iter().any(|item| item.selected);
     let has_selection = canvas.scene().any_selected();
-    let mut command = None;
-    let mut paste_position = None;
-    if response.context_menu_opened() || enabled {
+    let mcu_uid = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas
+            .scene()
+            .item_by_id(uid)
+            .and_then(|item| matches!(item.kind, Part::Mcu(_)).then(|| uid.to_owned()))
+    });
+    let serial_uid = canvas.single_selected_item_uid().and_then(|uid| {
+        canvas.scene().item_by_id(uid).and_then(|item| {
+            matches!(
+                item.kind,
+                Part::SerialTerm(_) | Part::SerialPort(_) | Part::Esp01(_)
+            )
+            .then(|| uid.to_owned())
+        })
+    });
+    let mut command = menu_command.filter(|_| enabled);
+    let mut mcu_action = None;
+    let mut main_mcu = None;
+    let mut mcu_monitor = None;
+    let mut peripheral_monitor = None;
+    let mut paste_position =
+        matches!(command, Some(EditorCommand::RequestPaste)).then(|| canvas.last_scene());
+    if response.context_menu_opened() || enabled || monitoring_enabled {
         response.context_menu(|ui| {
-            if !enabled {
+            if !enabled && !monitoring_enabled {
                 ui.close_menu();
+                return;
+            }
+            if let Some(uid) = &mcu_uid {
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new("Main MCU")
+                            .selected(main_mcu_uid(canvas) == Some(uid.as_str())),
+                    )
+                    .clicked()
+                {
+                    main_mcu = Some(uid.clone());
+                    ui.close_menu();
+                }
+                let has_eeprom = canvas.scene().item_by_id(uid).is_some_and(|item| {
+                    matches!(&item.kind, Part::Mcu(mcu) if !mcu.mcu.device.eeprom().is_empty())
+                });
+                for action in [
+                    McuFileAction::LoadFirmware,
+                    McuFileAction::ReloadFirmware,
+                    McuFileAction::LoadEeprom,
+                    McuFileAction::SaveEeprom,
+                ] {
+                    let active = match action {
+                        McuFileAction::ReloadFirmware => canvas.firmware_path_for(uid).is_some(),
+                        McuFileAction::LoadEeprom | McuFileAction::SaveEeprom => has_eeprom,
+                        McuFileAction::LoadFirmware => true,
+                    };
+                    if ui
+                        .add_enabled(enabled && active, egui::Button::new(action.title()))
+                        .clicked()
+                    {
+                        mcu_action = Some((uid.clone(), action));
+                        ui.close_menu();
+                    }
+                }
+                if ui
+                    .add_enabled(monitoring_enabled, egui::Button::new("Open MCU monitor"))
+                    .clicked()
+                {
+                    mcu_monitor = Some(uid.clone());
+                    ui.close_menu();
+                }
+                let ports = peripheral_monitor::ports_for(canvas, uid);
+                ui.add_enabled_ui(monitoring_enabled && !ports.is_empty(), |ui| {
+                    ui.menu_button("Open Monitor", |ui| {
+                        for port in ports {
+                            if ui.button(&port.name).clicked() {
+                                peripheral_monitor = Some(port);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+                if peripheral_monitor.is_some() {
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            if let Some(uid) = &serial_uid {
+                if ui
+                    .add_enabled(monitoring_enabled, egui::Button::new("Open Serial Monitor"))
+                    .clicked()
+                {
+                    peripheral_monitor = peripheral_monitor::ports_for(canvas, uid)
+                        .into_iter()
+                        .next();
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            if !enabled {
+                ui.label("Circuit editing is disabled during simulation.");
                 return;
             }
             if !has_selection {
                 for (label, shortcut, item, active) in [
-                    (
-                        "Paste",
-                        "Ctrl+V",
-                        EditorCommand::Paste,
-                        clipboard_text.is_some(),
-                    ),
+                    ("Paste", "Ctrl+V", EditorCommand::RequestPaste, true),
                     ("Undo", "Ctrl+Z", EditorCommand::Undo, canvas.can_undo()),
                     ("Redo", "Ctrl+Y", EditorCommand::Redo, canvas.can_redo()),
                 ] {
@@ -1407,6 +2329,15 @@ fn editor_commands(
                             .data(|data| data.get_temp::<Point>(paste_position_id));
                         ui.close_menu();
                     }
+                }
+                ui.separator();
+                if ui.button("Import Circuit").clicked() {
+                    command = Some(EditorCommand::Import);
+                    ui.close_menu();
+                }
+                if ui.button("Save Circuit as Image...").clicked() {
+                    command = Some(EditorCommand::ExportImage);
+                    ui.close_menu();
                 }
                 return;
             }
@@ -1451,19 +2382,25 @@ fn editor_commands(
             }
         });
     }
-    if command.is_some() {
+    if command.is_some()
+        || mcu_action.is_some()
+        || main_mcu.is_some()
+        || mcu_monitor.is_some()
+        || peripheral_monitor.is_some()
+    {
         response.request_focus();
     }
 
+    let mut pasted_text = None;
     if enabled && response.has_focus() && !response.context_menu_opened() && command.is_none() {
         command = ui.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Copy if has_item => Some(EditorCommand::Copy),
                 egui::Event::Cut if has_item => Some(EditorCommand::Cut),
-                egui::Event::Paste(text) if clipboard_text.as_ref() == Some(text) => {
+                egui::Event::Paste(text) => {
+                    pasted_text = Some(text.clone());
                     Some(EditorCommand::Paste)
                 }
-                egui::Event::Paste(_) => Some(EditorCommand::PasteInvalid),
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -1494,29 +2431,57 @@ fn editor_commands(
         });
     }
 
+    let pending_paste = ui.ctx().data_mut(|data| {
+        let pending = data.get_temp::<(Point, u64)>(pending_paste_id);
+        if pending.is_some_and(|(_, requested)| pass > requested) {
+            data.remove::<(Point, u64)>(pending_paste_id);
+        }
+        pending
+            .filter(|(_, requested)| pass == requested + 1)
+            .map(|(pos, _)| pos)
+    });
     let mut result = EditorCommandResult {
-        attempted: command.is_some(),
+        attempted: command.is_some()
+            || mcu_action.is_some()
+            || main_mcu.is_some()
+            || mcu_monitor.is_some()
+            || peripheral_monitor.is_some(),
+        mcu_file: mcu_action,
+        main_mcu,
+        mcu_monitor,
+        peripheral_monitor,
         ..Default::default()
     };
     match command {
-        Some(EditorCommand::Copy | EditorCommand::Cut) => {
-            if let Some(text) = canvas
-                .scene()
-                .selection_to_circ1()
-                .filter(|_| canvas.copy_selection())
-            {
+        Some(EditorCommand::Copy | EditorCommand::Cut) => match canvas.selection_for_clipboard() {
+            Ok(Some((source, origin))) => {
+                let text = format!(
+                    "CS-CIRCUIT-CLIPBOARD/1\n{} {}\n{}",
+                    origin.x, origin.y, source
+                );
                 ui.ctx().copy_text(text.clone());
                 *clipboard_text = Some(text);
                 if matches!(command, Some(EditorCommand::Cut)) {
                     result.changed = canvas.cut_selection().history;
                     result.removed = result.changed;
                 }
+            }
+            Ok(None) => result.error = Some("Cannot copy the selected component.".into()),
+            Err(error) => result.error = Some(error.to_string()),
+        },
+        Some(EditorCommand::RequestPaste) => {
+            if let Some(position) = paste_position {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(pending_paste_id, (position, pass)));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.ctx().request_repaint();
             } else {
-                result.error = Some("Cannot copy the selected component.");
+                result.error = Some("Cannot determine the paste position.".into());
             }
         }
         Some(EditorCommand::Paste) => {
-            let position = paste_position.or_else(|| {
+            let position = pending_paste.or_else(|| {
                 ui.input(|input| input.pointer.hover_pos())
                     .filter(|pos| response.rect.contains(*pos))
                     .map(|pos| {
@@ -1527,20 +2492,34 @@ fn editor_commands(
                     })
             });
             if let Some(scene) = position {
-                result.changed = canvas.paste_at(scene).history;
-                if !result.changed {
-                    result.error = Some("Cannot paste the copied component.");
+                let parsed = pasted_text
+                    .as_deref()
+                    .and_then(|text| text.strip_prefix("CS-CIRCUIT-CLIPBOARD/1\n"))
+                    .and_then(|text| text.split_once('\n'))
+                    .and_then(|(coords, source)| {
+                        let (x, y) = coords.split_once(' ')?;
+                        Some((source, Point::new(x.parse().ok()?, y.parse().ok()?)))
+                    });
+                match parsed {
+                    Some((source, origin)) => {
+                        match canvas.paste_from_clipboard(source, origin, scene) {
+                            Ok(change) => result.changed = change.history,
+                            Err(error) => result.error = Some(error.to_string()),
+                        }
+                    }
+                    None => {
+                        result.error =
+                            Some("Clipboard does not contain a valid circuit selection.".into())
+                    }
                 }
             } else {
-                result.error = Some("Move the pointer over the canvas before pasting.");
+                result.error = Some("Move the pointer over the canvas before pasting.".into());
             }
-        }
-        Some(EditorCommand::PasteInvalid) => {
-            result.error =
-                Some("The clipboard does not contain a component copied from this circuit.");
         }
         Some(EditorCommand::Undo) => result.changed = canvas.undo().history,
         Some(EditorCommand::Redo) => result.changed = canvas.redo().history,
+        Some(EditorCommand::Import) => result.import = true,
+        Some(EditorCommand::ExportImage) => result.export_image = true,
         Some(EditorCommand::Remove) => {
             result.changed = canvas.delete_selected().history;
             result.removed = result.changed;
@@ -1554,6 +2533,64 @@ fn editor_commands(
         None => {}
     }
     result
+}
+
+struct InspectorRow {
+    definition: PropRow,
+    name: String,
+    value: Option<String>,
+    editable: bool,
+    can_show: bool,
+}
+
+struct InspectorGroup {
+    name: String,
+    rows: Vec<InspectorRow>,
+}
+
+fn inspector_groups(item: &Item) -> Vec<InspectorGroup> {
+    let mut groups: Vec<_> = item
+        .prop_groups()
+        .into_iter()
+        .map(|group| InspectorGroup {
+            name: i18n::tr(group.name),
+            rows: group
+                .rows
+                .into_iter()
+                .filter(|row| row.visible)
+                .map(|row| InspectorRow {
+                    name: row.name.to_string(),
+                    value: item.prop_text(row.name),
+                    editable: item.kind.is_prop_persisted_or_updating(row.name),
+                    can_show: !matches!(&item.kind, Part::Tunnel(_)) || row.name != "Name",
+                    definition: row,
+                })
+                .collect(),
+        })
+        .collect();
+    if let Part::Subcircuit(subc) = &item.kind {
+        for exposed in subcircuit::exposed_items(&subc.nested_src) {
+            let rows = exposed
+                .part
+                .prop_groups()
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .filter(|row| row.visible && exposed.part.is_prop_persisted_or_updating(row.name))
+                .map(|row| InspectorRow {
+                    name: format!("exposed:{}:{}", exposed.circ_id, row.name),
+                    value: exposed.part.get_prop_text(row.name),
+                    editable: true,
+                    can_show: false,
+                    definition: row,
+                })
+                .collect();
+            groups.push(InspectorGroup {
+                name: exposed.label,
+                rows,
+            });
+        }
+    }
+    groups
 }
 
 fn properties_contents(
@@ -1570,50 +2607,67 @@ fn properties_contents(
     if editor.uid != item.id {
         editor.uid = item.id.clone();
         editor.drafts.clear();
+        editor.label_draft = None;
         editor.error = None;
     }
     let uid = item.id.clone();
     ui.strong(&uid);
     ui.label(i18n::tr(item.type_name()));
-    let groups = item.prop_groups();
-    let values: HashMap<_, _> = groups
-        .iter()
-        .flat_map(|group| &group.rows)
-        .map(|row| (row.name, item.prop_text(row.name)))
-        .collect();
-    let editable: HashSet<_> = groups
-        .iter()
-        .flat_map(|group| &group.rows)
-        .filter(|row| item.kind.is_prop_persisted_or_updating(row.name))
-        .map(|row| row.name)
-        .collect();
+    let label = item.label.clone();
+    let mut show_id = item.show_id;
+    let show_val = item.show_val;
+    let show_prop = item.show_prop.clone();
+    let groups = inspector_groups(item);
     let mut edit = None;
+    let mut label_edit = None;
+    let mut show_id_edit = None;
+    let mut show_val_edit = None;
     if let Some(error) = &editor.error {
         ui.label(format!("Error: {error}"));
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for group in groups {
-            let rows: Vec<_> = group.rows.into_iter().filter(|row| row.visible).collect();
-            if rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label("Label");
+            let mut draft = editor.label_draft.take().unwrap_or_else(|| label.clone());
+            let response = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(140.0));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if (ui.button("Apply").clicked() || enter) && draft != label {
+                label_edit = Some(draft.clone());
+            } else if draft != label {
+                editor.label_draft = Some(draft);
+            }
+            if ui
+                .checkbox(&mut show_id, "Show")
+                .on_hover_text("Show label on canvas")
+                .changed()
+            {
+                show_id_edit = Some(show_id);
+            }
+        });
+        for (group_index, group) in groups.into_iter().enumerate() {
+            if group.rows.is_empty() {
                 continue;
             }
             ui.separator();
-            ui.strong(i18n::tr(group.name));
-            egui::Grid::new(("inspector", &uid, group.name))
+            ui.strong(group.name);
+            egui::Grid::new(("inspector", &uid, group_index))
                 .num_columns(2)
                 .striped(true)
                 .show(ui, |ui| {
-                    for row in rows {
+                    for inspector_row in group.rows {
+                        let row = inspector_row.definition;
+                        let name = inspector_row.name;
                         ui.label(i18n::tr(row.caption));
-                        let Some(value) = values.get(row.name).and_then(Option::as_ref) else {
+                        let Some(value) = inspector_row.value else {
                             ui.label("Unavailable");
                             ui.end_row();
                             continue;
                         };
                         ui.horizontal(|ui| {
-                            if !row.enabled || !editable.contains(row.name) {
-                                ui.label(value);
-                                if row.enabled && !editable.contains(row.name) {
+                            if !row.enabled || !inspector_row.editable {
+                                ui.label(&value);
+                                if row.enabled && !inspector_row.editable {
                                     ui.label("(runtime only)");
                                 }
                             } else if row.kind == "bool" {
@@ -1621,7 +2675,7 @@ fn properties_contents(
                                     "true" | "1" | "false" | "0" => {
                                         let mut checked = value == "true" || value == "1";
                                         if ui.checkbox(&mut checked, "").changed() {
-                                            edit = Some((row.name, checked.to_string()));
+                                            edit = Some((name.clone(), checked.to_string()));
                                         }
                                     }
                                     _ => {
@@ -1630,7 +2684,7 @@ fn properties_contents(
                                 }
                             } else if row.kind == "enum" && !row.options.is_empty() {
                                 let mut selected = value.clone();
-                                egui::ComboBox::from_id_salt((&uid, row.name))
+                                egui::ComboBox::from_id_salt((&uid, &name))
                                     .selected_text(i18n::tr(&selected))
                                     .show_ui(ui, |ui| {
                                         for option in &row.options {
@@ -1641,24 +2695,36 @@ fn properties_contents(
                                             );
                                         }
                                     });
-                                if selected != *value {
-                                    edit = Some((row.name, selected));
+                                if selected != value {
+                                    edit = Some((name.clone(), selected));
                                 }
                             } else {
-                                let mut draft = editor
-                                    .drafts
-                                    .remove(row.name)
-                                    .unwrap_or_else(|| value.clone());
+                                let mut draft =
+                                    editor.drafts.remove(&name).unwrap_or_else(|| value.clone());
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut draft).desired_width(140.0),
                                 );
                                 let enter = response.lost_focus()
                                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                if (ui.button("Apply").clicked() || enter) && draft != *value {
-                                    edit = Some((row.name, draft.clone()));
+                                if (ui.button("Apply").clicked() || enter) && draft != value {
+                                    edit = Some((name.clone(), draft.clone()));
                                 }
-                                if draft != *value {
-                                    editor.drafts.insert(row.name, draft);
+                                if draft != value {
+                                    editor.drafts.insert(name.clone(), draft);
+                                }
+                            }
+                            if inspector_row.can_show
+                                && !row.name.is_empty()
+                                && row.kind != "path"
+                                && row.kind != "bool"
+                            {
+                                let mut checked = show_val && show_prop == name;
+                                if ui
+                                    .checkbox(&mut checked, "Show")
+                                    .on_hover_text("Show value on canvas")
+                                    .changed()
+                                {
+                                    show_val_edit = Some((name.clone(), checked));
                                 }
                             }
                         });
@@ -1667,10 +2733,20 @@ fn properties_contents(
                 });
         }
     });
+    if let Some(label) = label_edit {
+        editor.error = None;
+        return canvas.set_prop_label_for(&uid, label).history;
+    }
+    if let Some(show) = show_id_edit {
+        return canvas.set_prop_show_id_for(&uid, show).history;
+    }
+    if let Some((name, show)) = show_val_edit {
+        return canvas.set_show_prop_for(&uid, name, show).history;
+    }
     if let Some((name, value)) = edit {
-        match canvas.try_set_prop_text_for(&uid, name.to_string(), value) {
+        match canvas.try_set_prop_text_for(&uid, name.clone(), value) {
             Ok(_) => {
-                editor.drafts.remove(name);
+                editor.drafts.remove(&name);
                 editor.error = None;
                 return true;
             }
@@ -1884,6 +2960,12 @@ fn keyboard_input(
 
 impl eframe::App for Viewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let update_start = Instant::now();
+        let (window_rect, no_input) =
+            ctx.input(|input| (input.viewport().outer_rect, input.raw.events.is_empty()));
+        let window_move_only =
+            window_moved_without_input(self.last_window_rect, window_rect, no_input);
+        self.last_window_rect = window_rect;
         self.guard_window_close(ctx);
         self.poll_simulation(ctx);
         self.collect_simulation_log();
@@ -1892,16 +2974,92 @@ impl eframe::App for Viewer {
         }
         let dropped_files = ctx.input(|input| input.raw.dropped_files.clone());
         match dropped_path(&dropped_files) {
-            Ok(Some(path)) if self.pending_action.is_none() && self.save_as_path.is_none() => {
+            Ok(Some(path)) if self.pending_action.is_none() && self.import_dialog.is_none() => {
                 self.request_open(path.to_path_buf())
             }
             Ok(Some(_)) => {}
             Ok(None) => {}
             Err(error) => self.open_error = Some(error.into()),
         }
+        let blocked = self.pending_action.is_some()
+            || self.mcu_file_dialog.is_some()
+            || self.import_dialog.is_some()
+            || self.editor_pointer.is_some()
+            || self.canvas.scene().drawing();
+        let can_edit = self.simulation.is_none() && !blocked;
+        let menu_state = MainMenuState {
+            can_open: !blocked,
+            can_edit,
+            can_save: can_edit && self.source.is_some() && self.document_modified,
+            has_document: self.source.is_some(),
+            has_selection: self.canvas.scene().any_selected(),
+            has_item: self.canvas.scene().items().iter().any(|item| item.selected),
+            can_undo: self.canvas.can_undo(),
+            can_redo: self.canvas.can_redo(),
+            show_grid: self.canvas.show_grid(),
+            show_console: self.show_simulation_log,
+            show_monitor: self.show_registers,
+            running: self.simulation.is_some(),
+            started: self.simulation_started,
+            paused: self.simulation_paused,
+            stopping: self.simulation_stopped
+                || self
+                    .simulation
+                    .as_ref()
+                    .is_some_and(|worker| worker.is_stopping()),
+        };
+        let action = egui::TopBottomPanel::top("main_menu")
+            .show(ctx, |ui| main_menu(ui, &menu_state))
+            .inner;
+        let mut menu_command = None;
+        match action {
+            Some(MainMenuAction::File(action)) => self.file_action(action, ctx),
+            Some(MainMenuAction::Import) => {
+                self.component_library.cancel();
+                self.import_dialog = Some(ImportDialog::default());
+            }
+            Some(MainMenuAction::ExportImage) => self.choose_image_export(),
+            Some(MainMenuAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(MainMenuAction::Edit(command)) => menu_command = Some(command),
+            Some(MainMenuAction::SelectAll) => {
+                self.canvas.select_all();
+            }
+            Some(MainMenuAction::ZoomIn) => {
+                self.canvas.zoom_in();
+            }
+            Some(MainMenuAction::ZoomOut) => {
+                self.canvas.zoom_out();
+            }
+            Some(MainMenuAction::ZoomFit) => {
+                self.canvas.zoom_to_fit();
+            }
+            Some(MainMenuAction::ToggleGrid) => {
+                self.canvas.set_show_grid(!self.canvas.show_grid());
+            }
+            Some(MainMenuAction::ToggleConsole) => {
+                self.show_simulation_log = !self.show_simulation_log;
+            }
+            Some(MainMenuAction::ToggleMonitor) => {
+                self.show_registers = !self.show_registers;
+                if self.show_registers {
+                    self.open_mcu_monitor(None);
+                }
+            }
+            Some(MainMenuAction::CircuitSettings) => self.show_circuit_settings = true,
+            Some(MainMenuAction::Start) => self.start_simulation(ctx),
+            Some(MainMenuAction::PauseResume) => self.toggle_simulation_pause(),
+            Some(MainMenuAction::Stop) => self.stop_simulation(),
+            None => {}
+        }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Experimental circuit viewer");
+                if ui
+                    .add_enabled(can_edit && self.source.is_some(), egui::Button::new(i18n::tr("Circuit Settings")))
+                    .clicked()
+                {
+                    self.show_circuit_settings = true;
+                }
                 if ui.button("+").clicked() {
                     self.canvas.zoom_in();
                 }
@@ -1912,10 +3070,16 @@ impl eframe::App for Viewer {
                     self.canvas.zoom_to_fit();
                 }
                 ui.toggle_value(&mut self.show_simulation_log, "Console");
-                ui.toggle_value(&mut self.show_registers, "MCU monitor");
+                if self.simulation.is_some() {
+                    ui.toggle_value(&mut self.simulation_info.visible, i18n::tr("Simulation Info"));
+                }
+                if ui.toggle_value(&mut self.show_registers, "MCU monitor").clicked() && self.show_registers {
+                    self.open_mcu_monitor(None);
+                }
                 if ui
                     .add_enabled(
                         self.simulation.is_none()
+                            && self.import_dialog.is_none()
                             && self.editor_pointer.is_none()
                             && !self.canvas.scene().drawing()
                             && self.document_modified,
@@ -1923,11 +3087,12 @@ impl eframe::App for Viewer {
                     )
                     .clicked()
                 {
-                    self.save_error = self.save_circuit().err();
+                    self.save_or_save_as(ctx);
                 }
                 if ui
                     .add_enabled(
                         self.simulation.is_none()
+                            && self.import_dialog.is_none()
                             && self.editor_pointer.is_none()
                             && !self.canvas.scene().drawing()
                             && self.source.is_some(),
@@ -1935,13 +3100,13 @@ impl eframe::App for Viewer {
                     )
                     .clicked()
                 {
-                    self.begin_save_as();
+                    self.begin_save_as(ctx);
                 }
                 if self.simulation.is_none() {
                     if ui
                         .add_enabled(
                             self.pending_action.is_none()
-                                && self.save_as_path.is_none()
+                                && self.import_dialog.is_none()
                                 && self.editor_pointer.is_none()
                                 && !self.canvas.scene().drawing()
                                 && self.canvas.scene().any_selected(),
@@ -1957,6 +3122,7 @@ impl eframe::App for Viewer {
                     if ui
                         .add_enabled(
                             self.editor_pointer.is_none()
+                                && self.import_dialog.is_none()
                                 && !self.canvas.scene().drawing()
                                 && self.canvas.can_undo(),
                             egui::Button::new("Undo"),
@@ -1970,6 +3136,7 @@ impl eframe::App for Viewer {
                     if ui
                         .add_enabled(
                             self.editor_pointer.is_none()
+                                && self.import_dialog.is_none()
                                 && !self.canvas.scene().drawing()
                                 && self.canvas.can_redo(),
                             egui::Button::new("Redo"),
@@ -1985,6 +3152,7 @@ impl eframe::App for Viewer {
                     if ui
                         .add_enabled(
                             self.editor_pointer.is_none()
+                                && self.import_dialog.is_none()
                                 && !self.canvas.scene().drawing()
                                 && self.source.is_some(),
                             egui::Button::new("Run"),
@@ -2004,14 +3172,7 @@ impl eframe::App for Viewer {
                                 "Pause"
                             };
                             if ui.button(label).clicked() {
-                                let result = if self.simulation_paused {
-                                    worker.resume()
-                                } else {
-                                    worker.pause()
-                                };
-                                if let Err(error) = result {
-                                    self.simulation_error = Some(error);
-                                }
+                                self.toggle_simulation_pause();
                             }
                         } else {
                             ui.label("Starting...");
@@ -2023,25 +3184,27 @@ impl eframe::App for Viewer {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Circuit path:");
-                let path = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_input)
-                        .desired_width(350.0)
-                        .hint_text("Enter a path or drop a circuit file"),
-                );
-                let enter =
-                    path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if ui.button("Open").clicked() || enter {
-                    let path = PathBuf::from(&self.path_input);
-                    self.request_open(path);
+                if ui
+                    .add_enabled(self.import_dialog.is_none(), egui::Button::new("Open"))
+                    .clicked()
+                    && self.import_dialog.is_none()
+                {
+                    self.choose_circuit();
                 }
+                ui.label("or drop a circuit file");
             });
             if let Some(path) = self.canvas.file_path() {
                 let modified = if self.document_modified { " (unsaved)" } else { "" };
                 ui.label(format!("Viewing: {path}{modified}"));
+            } else if self.source.is_some() {
+                let modified = if self.document_modified { " (unsaved)" } else { "" };
+                ui.label(format!("Viewing: Untitled{modified}"));
             }
             if let Some(error) = &self.open_error {
                 ui.label(format!("Error: {error}"));
+            }
+            if let Some(error) = &self.editor_error {
+                ui.label(format!("Edit error: {error}"));
             }
             if let Some(error) = &self.simulation_error {
                 ui.label(format!("Simulation error: {error}"));
@@ -2049,19 +3212,13 @@ impl eframe::App for Viewer {
             if let Some(error) = &self.save_error {
                 ui.label(format!("Save error: {error}"));
             }
+            if let Some(error) = &self.image_export_error {
+                ui.label(format!("Image export error: {error}"));
+            }
             if self.source.is_some() {
                 ui.label("Experimental: stopping discards runtime state; running may modify external files.");
             }
             if let Some(frame) = &self.simulation_frame {
-                ui.label(format!("Simulated time: {:.3} s", frame.simulated_ps as f64 / 1e12));
-                let speed = frame
-                    .average_speed_percent
-                    .map(|value| format!("{value:.1}%"))
-                    .unwrap_or_else(|| "measuring...".into());
-                ui.label(format!(
-                    "Average speed: {speed} | Target: {:.1}%",
-                    frame.target_speed_percent
-                ));
                 if let Some(warning) = &frame.warning {
                     ui.label(format!("Simulation warning: {warning}"));
                 }
@@ -2077,7 +3234,11 @@ impl eframe::App for Viewer {
                         .last_register_request
                         .is_none_or(|last| last.elapsed() >= REGISTER_REFRESH_INTERVAL)
                 {
-                    match worker.request_registers() {
+                    let uid = self
+                        .monitor_uid
+                        .as_deref()
+                        .or_else(|| main_mcu_uid(&self.canvas));
+                    match worker.request_registers(uid) {
                         Ok(()) => {
                             self.register_request_pending = true;
                             self.last_register_request = Some(Instant::now());
@@ -2088,9 +3249,10 @@ impl eframe::App for Viewer {
             }
             let mut open = self.show_registers;
             let title = self
-                .register_snapshot
-                .as_ref()
-                .map(|s| s.id.as_str())
+                .monitor_uid
+                .as_deref()
+                .or_else(|| main_mcu_uid(&self.canvas))
+                .or_else(|| self.register_snapshot.as_ref().map(|s| s.id.as_str()))
                 .unwrap_or("MCU monitor");
             egui::Window::new(title)
                 .id(egui::Id::new("mcu_monitor"))
@@ -2198,7 +3360,7 @@ impl eframe::App for Viewer {
                         ui.label("Reading MCU registers...");
                     }
                     None if active_worker.is_some() => {
-                        ui.label("No MCU found in the running circuit.");
+                        ui.label("The selected MCU is not available in the running circuit.");
                     }
                     None => {
                         ui.label("Start a simulation to inspect MCU registers.");
@@ -2234,7 +3396,7 @@ impl eframe::App for Viewer {
                 .id(egui::Id::new("component_properties"))
                 .open(&mut open)
                 .resizable(true)
-                .default_width(260.0)
+                .default_width(380.0)
                 .show(ctx, |ui| {
                     changed = properties_contents(ui, &mut self.canvas, &mut self.property_editor);
                 });
@@ -2243,6 +3405,40 @@ impl eframe::App for Viewer {
             }
             self.show_properties = open;
         }
+        if self.show_circuit_settings && self.simulation.is_none() {
+            let mut open = self.show_circuit_settings;
+            if self.circuit_settings.show(ctx, &mut self.canvas, &mut open) {
+                self.document_modified = self.canvas.is_modified();
+            }
+            self.show_circuit_settings = open;
+        }
+        let placement_enabled = self.source.is_some()
+            && self.simulation.is_none()
+            && self.pending_action.is_none()
+            && self.mcu_file_dialog.is_none()
+            && self.import_dialog.is_none()
+            && self.editor_pointer.is_none()
+            && !self.canvas.scene().drawing();
+        if self.component_library.show(ctx, placement_enabled) {
+            if let Err(error) = self.component_library.refresh(&mut self.canvas) {
+                self.component_library.error = Some(error);
+            }
+            if let Some(worker) = &self.simulation {
+                let enabled =
+                    self.simulation_started && !worker.is_stopping() && !self.simulation_stopped;
+                if let Some(speed) = self.simulation_info.show(
+                    ctx,
+                    &self.canvas,
+                    self.simulation_frame.as_ref(),
+                    enabled,
+                ) {
+                    if let Err(error) = worker.set_current_speed(speed) {
+                        self.simulation_error = Some(error);
+                    }
+                }
+            }
+        }
+        let mut shortcut_action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             let size = ui.available_size();
             if size.x < 1.0 || size.y < 1.0 {
@@ -2272,6 +3468,9 @@ impl eframe::App for Viewer {
                 self.fit_on_first_frame = false;
             }
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+            if action.is_none() {
+                shortcut_action = file_shortcut(ctx, response.has_focus(), &menu_state);
+            }
             let active_worker = self.simulation.as_ref().filter(|worker| {
                 self.simulation_started && !worker.is_stopping() && !self.simulation_stopped
             });
@@ -2280,25 +3479,46 @@ impl eframe::App for Viewer {
             }
             let editing_enabled = self.simulation.is_none()
                 && self.pending_action.is_none()
-                && self.save_as_path.is_none();
+                && self.mcu_file_dialog.is_none();
+            let editing_enabled = editing_enabled && self.import_dialog.is_none();
+            let monitoring_enabled = self.pending_action.is_none()
+                && self.mcu_file_dialog.is_none()
+                && self.import_dialog.is_none()
+                && self.editor_pointer.is_none()
+                && !self.canvas.scene().drawing();
+            let (placed, placement_consumed) = self.component_library.canvas_input(
+                &mut self.canvas,
+                ui,
+                &response,
+                placement_enabled,
+            );
+            if placed {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
             let (changed, consumed) = editor_pointer_input(
                 &mut self.canvas,
                 ui,
                 &response,
                 &mut self.editor_pointer,
-                editing_enabled,
+                editing_enabled && !placement_consumed,
             );
             if changed {
                 self.document_modified = self.canvas.is_modified();
             }
-            let normal_editing = editing_enabled && !consumed && !self.canvas.scene().drawing();
+            let normal_editing = editing_enabled
+                && !placement_consumed
+                && !consumed
+                && !self.canvas.scene().drawing();
             select_on_click(&mut self.canvas, &response, normal_editing);
             let commands = editor_commands(
                 &mut self.canvas,
                 ui,
                 &response,
                 normal_editing && self.editor_pointer.is_none(),
+                monitoring_enabled && !placement_consumed,
                 &mut self.clipboard_text,
+                menu_command,
             );
             if commands.changed {
                 self.document_modified = self.canvas.is_modified();
@@ -2313,6 +3533,71 @@ impl eframe::App for Viewer {
             }
             if commands.properties {
                 self.show_properties = true;
+            }
+            if commands.import {
+                self.component_library.cancel();
+                self.import_dialog = Some(ImportDialog::default());
+            }
+            if commands.export_image {
+                self.choose_image_export();
+            }
+            if let Some(uid) = commands.main_mcu {
+                if self.monitor_uid.is_none() && main_mcu_uid(&self.canvas) != Some(uid.as_str()) {
+                    self.clear_monitor_data();
+                }
+                self.canvas.set_active_device_id(Some(uid));
+            }
+            if let Some(uid) = commands.mcu_monitor {
+                self.open_mcu_monitor(Some(uid));
+            }
+            if let Some(port) = commands.peripheral_monitor {
+                self.peripheral_monitors.open(port);
+            }
+            let serial_click_enabled = self.pending_action.is_none()
+                && self.mcu_file_dialog.is_none()
+                && self.import_dialog.is_none()
+                && self.editor_pointer.is_none()
+                && !self.canvas.scene().drawing()
+                && !placement_consumed;
+            if let Some(port) =
+                serial_monitor_on_click(&self.canvas, &response, serial_click_enabled)
+            {
+                self.peripheral_monitors.open(port);
+            }
+            if let Some((uid, action)) = commands.mcu_file {
+                let initial_path = match action {
+                    McuFileAction::LoadFirmware | McuFileAction::ReloadFirmware => self
+                        .canvas
+                        .firmware_path_for(&uid)
+                        .map(path::absolute)
+                        .transpose(),
+                    McuFileAction::LoadEeprom | McuFileAction::SaveEeprom => Ok(None),
+                };
+                let (path, mut error) = match initial_path {
+                    Ok(path) => (path.unwrap_or_default(), None),
+                    Err(error) => (
+                        PathBuf::new(),
+                        Some(format!("Cannot resolve firmware path: {error}")),
+                    ),
+                };
+                if matches!(action, McuFileAction::ReloadFirmware) && error.is_none() {
+                    error = match apply_mcu_file_action(&mut self.canvas, &uid, action, &path) {
+                        Ok(_) => {
+                            self.document_modified = self.canvas.is_modified();
+                            self.property_editor = PropertyEditor::default();
+                            None
+                        }
+                        Err(error) => Some(error),
+                    };
+                }
+                if !matches!(action, McuFileAction::ReloadFirmware) || error.is_some() {
+                    self.mcu_file_dialog = Some(McuFileDialog {
+                        uid,
+                        action,
+                        path,
+                        error,
+                    });
+                }
             }
             if delete_on_key(
                 &mut self.canvas,
@@ -2364,7 +3649,22 @@ impl eframe::App for Viewer {
                     }
                 }
             }
-            match self.draw(width, height, f64::from(dpr), Some(view)) {
+            let preview = if placement_enabled {
+                self.component_library
+                    .take_preview(&self.canvas, ui, &response)
+            } else {
+                None
+            };
+            let result = self.draw(
+                width,
+                height,
+                f64::from(dpr),
+                Some(view),
+                preview.as_ref().map(|(_, item)| item),
+                window_move_only,
+            );
+            self.component_library.restore_preview(preview);
+            match result {
                 Ok(id) => {
                     ui.painter().image(
                         id,
@@ -2442,7 +3742,33 @@ impl eframe::App for Viewer {
                 }
             }
         });
+        if let Some(action) = shortcut_action {
+            self.file_action(action, ctx);
+        }
         self.show_save_dialogs(ctx);
+        self.show_mcu_file_dialog(ctx);
+        self.show_import_dialog(ctx);
+        let can_send = self.simulation_started
+            && !self.simulation_paused
+            && !self.simulation_stopped
+            && self
+                .simulation
+                .as_ref()
+                .is_some_and(|worker| !worker.is_stopping())
+            && self.pending_action.is_none()
+            && self.mcu_file_dialog.is_none();
+        let can_send = can_send && self.import_dialog.is_none();
+        for request in self.peripheral_monitors.show(ctx, &self.canvas, can_send) {
+            if let Some(worker) = &self.simulation {
+                if let Err(error) = worker.serial_port(request.uid, request.operation) {
+                    self.simulation_error = Some(error);
+                }
+                if self.simulation.is_some() {
+                    self.simulation_info
+                        .record_gui_time(update_start, Instant::now());
+                }
+            }
+        }
     }
 }
 
@@ -2452,11 +3778,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("Usage: cs-egui [circuit file]".into());
     }
-    let mut canvas = Canvas::new();
-    let source = path
-        .as_ref()
-        .map(|path| load_circuit(&mut canvas, path))
-        .transpose()?;
+    let mut canvas = Canvas::empty();
+    let source = Some(if let Some(path) = path.as_ref() {
+        load_circuit(&mut canvas, path)?
+    } else {
+        canvas.to_circ1()
+    });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_drag_and_drop(true),
@@ -2491,7 +3818,19 @@ mod tests {
 
     use super::*;
 
-    fn painted_text(output: &egui::FullOutput) -> Vec<String> {
+    #[test]
+    fn only_a_move_without_input_can_reuse_the_canvas() {
+        let old = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
+        let moved = old.translate(egui::vec2(30.0, 40.0));
+        let resized = egui::Rect::from_min_size(moved.min, egui::vec2(900.0, 600.0));
+        assert!(window_moved_without_input(Some(old), Some(moved), true));
+        assert!(!window_moved_without_input(Some(old), Some(moved), false));
+        assert!(!window_moved_without_input(Some(old), Some(old), true));
+        assert!(!window_moved_without_input(Some(old), Some(resized), true));
+        assert!(!window_moved_without_input(None, Some(moved), true));
+    }
+
+    pub(crate) fn painted_text(output: &egui::FullOutput) -> Vec<String> {
         fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
@@ -2510,7 +3849,7 @@ mod tests {
         texts
     }
 
-    fn text_position(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+    pub(crate) fn text_position(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
         fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(shape) if shape.galley.job.text == text => {
@@ -2525,6 +3864,400 @@ mod tests {
             .iter()
             .find_map(|shape| find(&shape.shape, text))
             .unwrap_or_else(|| panic!("text not painted: {text}"))
+    }
+
+    #[test]
+    fn image_export_preserves_history_and_rejects_bad_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "cs-egui-image-export-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut canvas = Canvas::empty();
+        canvas.set_view_size(160.0, 120.0);
+        canvas.add_component_at("Resistor", Point::zero());
+        canvas.add_component_at("Battery", Point::new(80.0, 0.0));
+        canvas.undo();
+        let before = canvas.to_circ1();
+        assert!(canvas.can_redo());
+        let svg = dir.join("circuit.svg");
+        export_circuit_image(&canvas, &Palette::light(), &svg).unwrap();
+        let content = fs::read_to_string(&svg).unwrap();
+        assert!(content.contains("<svg"));
+        assert!(content.contains("viewBox"));
+        let invalid = dir.join("existing.circ1");
+        fs::write(&invalid, "do not overwrite").unwrap();
+        assert!(export_circuit_image(&canvas, &Palette::light(), &invalid).is_err());
+        assert_eq!(fs::read_to_string(&invalid).unwrap(), "do not overwrite");
+        assert!(
+            export_circuit_image(&canvas, &Palette::light(), &dir.join("no-extension")).is_err()
+        );
+        assert!(
+            export_circuit_image(
+                &canvas,
+                &Palette::light(),
+                &dir.join("missing").join("circuit.svg")
+            )
+            .is_err()
+        );
+        assert_eq!(canvas.to_circ1(), before);
+        assert!(canvas.can_redo());
+        fs::remove_file(svg).unwrap();
+        fs::remove_file(invalid).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn main_menu_dispatches_available_actions_and_blocks_editing_while_running() {
+        fn frame(
+            ctx: &egui::Context,
+            state: &MainMenuState,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, Option<MainMenuAction>) {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("test_menu").show(ctx, |ui| {
+                        action = main_menu(ui, state);
+                    });
+                },
+            );
+            (output, action)
+        }
+        fn click(
+            ctx: &egui::Context,
+            state: &MainMenuState,
+            label: &str,
+        ) -> Option<MainMenuAction> {
+            let (output, _) = frame(ctx, state, vec![]);
+            let pos = text_position(&output, label);
+            let pointer = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(ctx, state, pointer(true));
+            frame(ctx, state, pointer(false)).1
+        }
+
+        let ctx = egui::Context::default();
+        let mut state = MainMenuState {
+            can_open: true,
+            can_edit: true,
+            can_save: true,
+            has_document: true,
+            has_item: true,
+            has_selection: true,
+            can_undo: true,
+            ..Default::default()
+        };
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(
+            click(&ctx, &state, "New Circuit"),
+            Some(MainMenuAction::File(FileAction::New))
+        );
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(
+            click(&ctx, &state, "Save As..."),
+            Some(MainMenuAction::File(FileAction::SaveAs))
+        );
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(
+            click(&ctx, &state, "Save Circuit as Image..."),
+            Some(MainMenuAction::ExportImage)
+        );
+        assert_eq!(click(&ctx, &state, "Edit"), None);
+        assert_eq!(
+            click(&ctx, &state, "Copy"),
+            Some(MainMenuAction::Edit(EditorCommand::Copy))
+        );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(
+            click(&ctx, &state, "Circuit Settings..."),
+            Some(MainMenuAction::CircuitSettings)
+        );
+        state.running = true;
+        state.started = true;
+        state.can_edit = false;
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(
+            click(&ctx, &state, "New Circuit"),
+            Some(MainMenuAction::File(FileAction::New))
+        );
+        state.can_open = false;
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(click(&ctx, &state, "New Circuit"), None);
+        state.can_open = true;
+        assert_eq!(click(&ctx, &state, "Save Circuit as Image..."), None);
+        assert_eq!(click(&ctx, &state, "Edit"), None);
+        assert_eq!(click(&ctx, &state, "Paste"), None);
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(click(&ctx, &state, "Circuit Settings..."), None);
+        assert_eq!(
+            click(&ctx, &state, "Pause"),
+            Some(MainMenuAction::PauseResume)
+        );
+        state.stopping = true;
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(click(&ctx, &state, "Stop"), None);
+        state.running = false;
+        state.stopping = false;
+        state.can_edit = true;
+        assert_eq!(click(&ctx, &state, "Run"), Some(MainMenuAction::Start));
+        assert_eq!(click(&ctx, &state, "View"), None);
+        assert_eq!(
+            click(&ctx, &state, "Show Grid"),
+            Some(MainMenuAction::ToggleGrid)
+        );
+    }
+
+    #[test]
+    fn file_shortcuts_respect_focus_modifiers_and_menu_state() {
+        fn shortcut(
+            state: &MainMenuState,
+            key: egui::Key,
+            modifiers: egui::Modifiers,
+            repeat: bool,
+            focus: Option<bool>,
+        ) -> Option<FileAction> {
+            let ctx = egui::Context::default();
+            let mut action = None;
+            let mut text = String::new();
+            if repeat {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        }],
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let text_response = ui.text_edit_singleline(&mut text);
+                        let canvas =
+                            ui.allocate_response(egui::vec2(100.0, 100.0), egui::Sense::click());
+                        match focus {
+                            Some(true) => canvas.request_focus(),
+                            Some(false) => text_response.request_focus(),
+                            None => {}
+                        }
+                        action = file_shortcut(ctx, canvas.has_focus(), state);
+                    });
+                },
+            );
+            action
+        }
+
+        let mut state = MainMenuState {
+            can_open: true,
+            can_edit: true,
+            can_save: true,
+            has_document: true,
+            ..Default::default()
+        };
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let shift = egui::Modifiers {
+            shift: true,
+            ..command
+        };
+        assert_eq!(
+            shortcut(&state, egui::Key::N, command, false, Some(true)),
+            Some(FileAction::New)
+        );
+        assert_eq!(
+            shortcut(&state, egui::Key::O, command, false, None),
+            Some(FileAction::Open)
+        );
+        assert_eq!(
+            shortcut(&state, egui::Key::S, command, false, None),
+            Some(FileAction::Save)
+        );
+        assert_eq!(
+            shortcut(&state, egui::Key::S, shift, false, None),
+            Some(FileAction::SaveAs)
+        );
+        assert_eq!(
+            shortcut(&state, egui::Key::S, command, false, Some(false)),
+            None
+        );
+        assert_eq!(shortcut(&state, egui::Key::S, command, true, None), None);
+        assert_eq!(shortcut(&state, egui::Key::N, shift, false, None), None);
+        assert_eq!(
+            shortcut(
+                &state,
+                egui::Key::S,
+                egui::Modifiers {
+                    alt: true,
+                    ..command
+                },
+                false,
+                None
+            ),
+            None
+        );
+        state.can_edit = false;
+        state.can_save = false;
+        assert_eq!(
+            shortcut(&state, egui::Key::N, command, false, None),
+            Some(FileAction::New)
+        );
+        assert_eq!(shortcut(&state, egui::Key::S, command, false, None), None);
+        assert_eq!(shortcut(&state, egui::Key::S, shift, false, None), None);
+        state.can_open = false;
+        assert_eq!(shortcut(&state, egui::Key::N, command, false, None), None);
+        assert_eq!(shortcut(&state, egui::Key::O, command, false, None), None);
+    }
+
+    #[test]
+    fn main_menu_clipboard_uses_canvas_command_and_last_position() {
+        fn frame(
+            ctx: &egui::Context,
+            canvas: &mut Canvas,
+            clipboard: &mut Option<String>,
+            enabled: bool,
+            command: Option<EditorCommand>,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, EditorCommandResult) {
+            let mut result = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        result = editor_commands(
+                            canvas, ui, &response, enabled, enabled, clipboard, command,
+                        );
+                    });
+                },
+            );
+            (output, result)
+        }
+
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::empty();
+        canvas.scene_mut().add_default_resistor(80.0, 0.0);
+        canvas.scene_mut().select_only(0);
+        let mut clipboard = None;
+        let (_, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            false,
+            Some(EditorCommand::Copy),
+            vec![],
+        );
+        assert!(!result.attempted);
+        assert!(clipboard.is_none());
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            Some(EditorCommand::Copy),
+            vec![],
+        );
+        let copied = clipboard.clone().unwrap();
+        let (output, _) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            Some(EditorCommand::RequestPaste),
+            vec![],
+        );
+        assert!(output.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))
+        }));
+        let (_, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            None,
+            vec![egui::Event::Paste(copied)],
+        );
+        assert!(result.changed);
+        assert_eq!(canvas.scene().items().len(), 2);
+        let pasted = canvas
+            .scene()
+            .items()
+            .iter()
+            .find(|item| item.selected)
+            .unwrap();
+        assert_eq!(pasted.position(), Point::zero());
+        canvas.undo();
+        assert_eq!(canvas.scene().items().len(), 1);
+    }
+
+    fn row_text_position(output: &egui::FullOutput, text: &str, y: f32) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, text: &str, y: f32) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                    let pos = shape.pos + shape.galley.size() * 0.5;
+                    ((pos.y - y).abs() < 5.0).then_some(pos)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text, y)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, text, y))
+            .unwrap()
     }
 
     #[test]
@@ -2567,7 +4300,6 @@ mod tests {
                 },
             ]
         }
-
         let ctx = egui::Context::default();
         let mut registers = vec![
             RegisterValue {
@@ -2713,8 +4445,13 @@ mod tests {
             .try_set_prop_text_for("Resistor-1", "Resistance".into(), "2 kΩ".into())
             .unwrap();
         let source = simulation_source(&canvas, &original);
-        let mut worker = Worker::start(source, "edited.circ1".into(), egui::Context::default())
-            .expect("start worker");
+        let mut worker = Worker::start(
+            source,
+            "edited.circ1".into(),
+            egui::Context::default(),
+            None,
+        )
+        .expect("start worker");
         let (sender, receiver) = std::sync::mpsc::channel();
         worker
             .inspect(move |canvas| {
@@ -2747,7 +4484,7 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(640.0, 360.0),
+                        egui::vec2(640.0, 1200.0),
                     )),
                     events,
                     ..Default::default()
@@ -2777,20 +4514,22 @@ mod tests {
         let original = canvas.to_circ1();
         let mut editor = PropertyEditor::default();
         frame(&ctx, &mut canvas, &mut editor, vec![]);
-        editor.drafts.insert("Resistance", "not a value".into());
+        editor
+            .drafts
+            .insert("Resistance".into(), "not a value".into());
         let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
-        let pos = text_position(&output, "Apply");
         let label = text_position(&output, &i18n::tr("Resistance"));
-        assert!((pos.y - label.y).abs() < 5.0);
+        let pos = row_text_position(&output, "Apply", label.y);
         frame(&ctx, &mut canvas, &mut editor, click(pos, true));
         let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(pos, false));
         assert!(!changed);
         assert!(editor.error.is_some());
         assert_eq!(canvas.to_circ1(), original);
 
-        editor.drafts.insert("Resistance", "2 kΩ".into());
+        editor.drafts.insert("Resistance".into(), "2 kΩ".into());
         let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
-        let pos = text_position(&output, "Apply");
+        let label = text_position(&output, &i18n::tr("Resistance"));
+        let pos = row_text_position(&output, "Apply", label.y);
         frame(&ctx, &mut canvas, &mut editor, click(pos, true));
         let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(pos, false));
         assert!(changed);
@@ -2804,6 +4543,100 @@ mod tests {
             2_000.0
         );
         assert!(canvas.is_modified());
+        let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
+        let label = text_position(&output, &i18n::tr("Resistance"));
+        let show = row_text_position(&output, "Show", label.y);
+        frame(&ctx, &mut canvas, &mut editor, click(show, true));
+        let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(show, false));
+        assert!(changed);
+        assert!(!canvas.scene().item_by_id("Resistor-1").unwrap().show_val);
+        canvas.undo();
+        assert!(canvas.scene().item_by_id("Resistor-1").unwrap().show_val);
+        let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
+        let label = text_position(&output, "Label");
+        let show = row_text_position(&output, "Show", label.y);
+        frame(&ctx, &mut canvas, &mut editor, click(show, true));
+        let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(show, false));
+        assert!(changed);
+        assert!(canvas.scene().item_by_id("Resistor-1").unwrap().show_id);
+        canvas.undo();
+        assert!(!canvas.scene().item_by_id("Resistor-1").unwrap().show_id);
+
+        let nested = r#"<circuit version="1.0.0">
+<item itemtype="Resistor" CircId="R-1" label="First resistor" mainComp="true" Resistance="1 kΩ" />
+<item itemtype="Resistor" CircId="R-2" label="Second resistor" mainComp="true" Resistance="2 kΩ" />
+<item itemtype="Resistor" CircId="R-3" label="Hidden resistor" Resistance="3 kΩ" />
+</circuit>"#;
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::empty();
+        canvas.scene_mut().add_saved_item(Item::subcircuit(
+            "Sub-1",
+            0.0,
+            0.0,
+            "Sub",
+            Default::default(),
+            nested,
+            None,
+            false,
+        ));
+        canvas.scene_mut().select_only(0);
+        let mut editor = PropertyEditor::default();
+        let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
+        text_position(&output, "First resistor");
+        text_position(&output, "Second resistor");
+        let groups = inspector_groups(canvas.scene().item_by_id("Sub-1").unwrap());
+        assert!(!groups.iter().any(|group| group.name == "Hidden resistor"));
+        assert!(
+            groups
+                .iter()
+                .flat_map(|group| &group.rows)
+                .any(|row| { row.name == "exposed:R-2:Resistance" && !row.can_show })
+        );
+        let original = canvas.to_circ1();
+        editor
+            .drafts
+            .insert("exposed:R-1:Resistance".into(), "invalid".into());
+        editor
+            .drafts
+            .insert("exposed:R-2:Resistance".into(), "4 kΩ".into());
+        let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
+        let label = text_position(&output, &i18n::tr("Resistance"));
+        let apply = row_text_position(&output, "Apply", label.y);
+        frame(&ctx, &mut canvas, &mut editor, click(apply, true));
+        let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(apply, false));
+        assert!(!changed);
+        assert!(editor.error.is_some());
+        assert_eq!(canvas.to_circ1(), original);
+
+        editor
+            .drafts
+            .insert("exposed:R-1:Resistance".into(), "5 kΩ".into());
+        let (output, _) = frame(&ctx, &mut canvas, &mut editor, vec![]);
+        let label = text_position(&output, &i18n::tr("Resistance"));
+        let apply = row_text_position(&output, "Apply", label.y);
+        frame(&ctx, &mut canvas, &mut editor, click(apply, true));
+        let (_, changed) = frame(&ctx, &mut canvas, &mut editor, click(apply, false));
+        assert!(changed);
+        assert!(editor.error.is_none());
+        assert_eq!(
+            editor
+                .drafts
+                .get("exposed:R-2:Resistance")
+                .map(String::as_str),
+            Some("4 kΩ")
+        );
+        let Part::Subcircuit(subc) = &canvas.scene().item_by_id("Sub-1").unwrap().kind else {
+            panic!("expected subcircuit");
+        };
+        let exposed = subcircuit::exposed_items(&subc.nested_src);
+        assert_eq!(
+            exposed[0].part.get_prop_text("Resistance").as_deref(),
+            Some("5 kΩ")
+        );
+        assert_eq!(
+            exposed[1].part.get_prop_text("Resistance").as_deref(),
+            Some("2 kΩ")
+        );
     }
 
     #[test]
@@ -2953,6 +4786,68 @@ mod tests {
     }
 
     #[test]
+    fn terminal_open_button_works_after_stopped_editor_pointer_release() {
+        fn frame(
+            ctx: &egui::Context,
+            canvas: &mut Canvas,
+            pointer: &mut Option<EditorPointer>,
+            events: Vec<egui::Event>,
+        ) -> (egui::Rect, Option<MonitorPort>) {
+            let mut rect = egui::Rect::NOTHING;
+            let mut result = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (area, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        rect = area;
+                        editor_pointer_input(canvas, ui, &response, pointer, true);
+                        result = serial_monitor_on_click(canvas, &response, pointer.is_none());
+                    });
+                },
+            );
+            (rect, result)
+        }
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_serial_term(0.0, 0.0);
+        let expected = peripheral_monitor::ports_for(&canvas, &uid).remove(0);
+        let mut pointer = None;
+        let (rect, _) = frame(&ctx, &mut canvas, &mut pointer, vec![]);
+        let point = canvas.viewport().map_from_circuit(Point::new(30.0, 0.0));
+        let pos = rect.min + egui::vec2(point.x as f32, point.y as f32);
+        let mut result = None;
+        for pressed in [true, false] {
+            result = frame(
+                &ctx,
+                &mut canvas,
+                &mut pointer,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+            .1;
+        }
+        assert_eq!(result, Some(expected));
+    }
+
+    #[test]
     fn context_menu_and_shortcuts_edit_the_target_only_when_enabled() {
         fn frame(
             ctx: &egui::Context,
@@ -2981,7 +4876,9 @@ mod tests {
                         let (area, response) =
                             ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                         rect = area;
-                        result = editor_commands(canvas, ui, &response, enabled, clipboard);
+                        result = editor_commands(
+                            canvas, ui, &response, enabled, enabled, clipboard, None,
+                        );
                     });
                 },
             );
@@ -3261,6 +5158,7 @@ mod tests {
             click(empty, egui::PointerButton::Secondary, false),
         );
         assert!(!canvas.scene().any_selected());
+        let external_clipboard = clipboard.take().unwrap();
         let (output, _, _) = frame(&ctx, &mut canvas, &mut clipboard, true, 2.6, vec![]);
         text_position(&output, "Undo");
         text_position(&output, "Redo");
@@ -3273,13 +5171,28 @@ mod tests {
             2.7,
             click(paste, egui::PointerButton::Primary, true),
         );
-        let (_, _, result) = frame(
+        let (output, _, result) = frame(
             &ctx,
             &mut canvas,
             &mut clipboard,
             true,
             2.8,
             click(paste, egui::PointerButton::Primary, false),
+        );
+        assert!(!result.changed);
+        assert!(output.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))
+        }));
+        let (_, _, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            2.85,
+            vec![egui::Event::Paste(external_clipboard.clone())],
         );
         assert!(result.changed);
         assert_eq!(canvas.scene().items().len(), 3);
@@ -3322,6 +5235,135 @@ mod tests {
         );
         assert!(result.changed);
         assert_eq!(canvas.scene().items().len(), 3);
+        let other_empty = rect.min + egui::vec2(180.0, 60.0);
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.2,
+            click(other_empty, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.3,
+            click(other_empty, egui::PointerButton::Secondary, false),
+        );
+        let (output, _, _) = frame(&ctx, &mut canvas, &mut clipboard, true, 3.4, vec![]);
+        let import = text_position(&output, "Import Circuit");
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.5,
+            click(import, egui::PointerButton::Primary, true),
+        );
+        let (_, _, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.6,
+            click(import, egui::PointerButton::Primary, false),
+        );
+        assert!(result.import);
+
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.7,
+            click(other_empty, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.8,
+            click(other_empty, egui::PointerButton::Secondary, false),
+        );
+        let (output, _, _) = frame(&ctx, &mut canvas, &mut clipboard, true, 3.9, vec![]);
+        let export = text_position(&output, "Save Circuit as Image...");
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.91,
+            click(export, egui::PointerButton::Primary, true),
+        );
+        let (_, _, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.92,
+            click(export, egui::PointerButton::Primary, false),
+        );
+        assert!(result.export_image);
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.93,
+            click(other_empty, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            3.94,
+            click(other_empty, egui::PointerButton::Secondary, false),
+        );
+        let (output, _, _) = frame(&ctx, &mut canvas, &mut clipboard, true, 3.95, vec![]);
+        let paste = text_position(&output, "Paste");
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            4.0,
+            click(paste, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            4.1,
+            click(paste, egui::PointerButton::Primary, false),
+        );
+        frame(&ctx, &mut canvas, &mut clipboard, true, 4.2, vec![]);
+        let later_pos = rect.min + egui::vec2(400.0, 150.0);
+        let expected = canvas.viewport().map_to_circuit(Point::new(400.0, 150.0));
+        let (_, _, result) = frame(
+            &ctx,
+            &mut canvas,
+            &mut clipboard,
+            true,
+            4.3,
+            vec![
+                egui::Event::PointerMoved(later_pos),
+                egui::Event::Paste(external_clipboard),
+            ],
+        );
+        assert!(result.changed);
+        let pasted = canvas
+            .scene()
+            .items()
+            .iter()
+            .find(|item| item.selected)
+            .unwrap();
+        assert!((pasted.x - expected.x).abs() <= 4.0);
+        assert!((pasted.y - expected.y).abs() <= 4.0);
     }
 
     #[test]
@@ -3960,6 +6002,142 @@ mod tests {
     }
 
     #[test]
+    fn label_drag_moves_only_the_selected_text_and_supports_undo() {
+        fn frame(
+            ctx: &egui::Context,
+            canvas: &mut Canvas,
+            pointer: &mut Option<EditorPointer>,
+            enabled: bool,
+            events: Vec<egui::Event>,
+        ) -> (egui::Rect, egui::CursorIcon) {
+            let mut rect = egui::Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (area, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        rect = area;
+                        let (_, consumed) =
+                            editor_pointer_input(canvas, ui, &response, pointer, enabled);
+                        select_on_click(canvas, &response, enabled && !consumed);
+                    });
+                },
+            );
+            (rect, output.platform_output.cursor_icon)
+        }
+        fn button(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        for rotation in [0.0, 90.0] {
+            for is_val in [false, true] {
+                let ctx = egui::Context::default();
+                let mut canvas = Canvas::empty();
+                canvas.scene_mut().add_default_resistor(0.0, 0.0);
+                canvas.scene_mut().add_default_resistor(100.0, 0.0);
+                canvas.scene_mut().items_mut()[0].show_id = true;
+                canvas.scene_mut().items_mut()[0].rotation = rotation;
+                let start_pin = canvas.scene().pin_scene("Resistor-1-rPin").unwrap();
+                let end_pin = canvas.scene().pin_scene("Resistor-2-lPin").unwrap();
+                canvas.scene_mut().connect_pins(
+                    "Resistor-1-rPin",
+                    start_pin,
+                    "Resistor-2-lPin",
+                    end_pin,
+                );
+                canvas.set_zoom(1.5);
+                canvas.mark_saved();
+                let original = canvas.to_circ1();
+                let wire = canvas.scene().wires()[0].points.clone();
+                let item = &canvas.scene().items()[0];
+                let label_pos = item.label_pos();
+                let val_pos = item.val_pos();
+                let (x, y) = if is_val { val_pos } else { label_pos };
+                let scene = item.map_local(Point::new(x + 4.0, y + 4.0));
+                assert!(matches!(
+                    canvas.scene().hit_top(scene),
+                    Some(HitTarget::Label { index: 0, is_val: value }) if value == is_val
+                ));
+                let mut pointer = None;
+                let (rect, _) = frame(&ctx, &mut canvas, &mut pointer, true, vec![]);
+                let pos = canvas.viewport().map_from_circuit(scene);
+                let from = rect.min + egui::vec2(pos.x as f32, pos.y as f32);
+                let to = from + egui::vec2(48.0, 36.0);
+
+                let (_, cursor) = frame(
+                    &ctx,
+                    &mut canvas,
+                    &mut pointer,
+                    true,
+                    vec![egui::Event::PointerMoved(from)],
+                );
+                assert_eq!(cursor, egui::CursorIcon::Grab);
+                frame(&ctx, &mut canvas, &mut pointer, true, button(from, true));
+                frame(&ctx, &mut canvas, &mut pointer, true, button(from, false));
+                assert!(canvas.scene().items()[0].selected);
+                assert!(!canvas.can_undo());
+                canvas.scene_mut().items_mut()[1].selected = true;
+
+                frame(&ctx, &mut canvas, &mut pointer, false, button(from, true));
+                frame(&ctx, &mut canvas, &mut pointer, false, button(to, false));
+                assert_eq!(canvas.to_circ1(), original);
+
+                frame(&ctx, &mut canvas, &mut pointer, true, button(from, true));
+                let (_, cursor) = frame(
+                    &ctx,
+                    &mut canvas,
+                    &mut pointer,
+                    true,
+                    vec![egui::Event::PointerMoved(to)],
+                );
+                assert_eq!(cursor, egui::CursorIcon::Grabbing);
+                frame(&ctx, &mut canvas, &mut pointer, true, button(to, false));
+                let item = &canvas.scene().items()[0];
+                assert_eq!(item.position(), Point::zero());
+                assert_eq!(canvas.scene().items()[1].position(), Point::new(100.0, 0.0));
+                assert_eq!(canvas.scene().wires()[0].points, wire);
+                if is_val {
+                    assert!(item.custom_val_pos);
+                    assert_ne!(item.val_pos(), val_pos);
+                    assert_eq!(item.label_pos(), label_pos);
+                } else {
+                    assert!(item.custom_label_pos);
+                    assert_ne!(item.label_pos(), label_pos);
+                    assert_eq!(item.val_pos(), val_pos);
+                }
+                assert!(canvas.is_modified());
+                let moved = canvas.to_circ1();
+                canvas.undo();
+                assert_eq!(canvas.to_circ1(), original);
+                canvas.redo();
+                assert_eq!(canvas.to_circ1(), moved);
+                let mut loaded = Canvas::empty();
+                loaded.load_circ1(&moved, None).unwrap();
+                let restored = &loaded.scene().items()[0];
+                assert_eq!(restored.label_pos(), canvas.scene().items()[0].label_pos());
+                assert_eq!(restored.val_pos(), canvas.scene().items()[0].val_pos());
+            }
+        }
+    }
+
+    #[test]
     fn stopped_canvas_drag_moves_connected_parts_and_releases_controls() {
         fn frame(
             ctx: &egui::Context,
@@ -4361,6 +6539,394 @@ mod tests {
     }
 
     #[test]
+    fn mcu_context_menu_targets_files_main_device_and_runtime_monitor() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("cs-engine")
+            .join("tests")
+            .join("fixtures")
+            .join("components")
+            .join("AVR")
+            .join("AVR")
+            .join("register_test.sim1");
+        let mut canvas = Canvas::new();
+        canvas
+            .load_circ1(
+                r#"<circuit version="1.0.0">
+<item itemtype="Mcu" CircId="mega328-1" Pos="-120,0" />
+<item itemtype="Mcu" CircId="mega328-2" Pos="120,0" />
+</circuit>"#,
+                Some(fixture.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, true, vec![]);
+        canvas.zoom_to_fit();
+        let body = canvas
+            .scene()
+            .item_by_id("mega328-2")
+            .unwrap()
+            .hit_rect()
+            .center();
+        let mapped = canvas.viewport().map_from_circuit(body);
+        let pos = egui::pos2(8.0 + mapped.x as f32, 8.0 + mapped.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        assert_eq!(
+            canvas.single_selected_item_uid(),
+            Some("mega328-2"),
+            "hit: {:?}, pos: {:?}",
+            canvas.scene().hit_top(body),
+            pos
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let load = text_position(&output, "Load Firmware");
+        text_position(&output, "Reload Firmware");
+        text_position(&output, "Load EEPROM data from file");
+        text_position(&output, "Save EEPROM data to file");
+        frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        let (uid, action) = action.mcu_file.expect("MCU action");
+        assert_eq!(uid, "mega328-2");
+        assert!(matches!(action, McuFileAction::LoadFirmware));
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        frame(&mut canvas, true, vec![]);
+        frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.mcu_file.is_none());
+        assert!(action.main_mcu.is_none());
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let submenu = text_position(&output, "Open Monitor");
+        frame(
+            &mut canvas,
+            false,
+            click(submenu, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(submenu, egui::PointerButton::Primary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        text_position(&output, "USART0");
+        text_position(&output, "TWI");
+        let spi = text_position(&output, "SPI");
+        frame(
+            &mut canvas,
+            false,
+            click(spi, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(spi, egui::PointerButton::Primary, false),
+        );
+        let expected = peripheral_monitor::ports_for(&canvas, "mega328-2")
+            .into_iter()
+            .find(|port| port.name == "SPI");
+        assert_eq!(action.peripheral_monitor, expected);
+        assert!(!action.changed);
+        frame(&mut canvas, false, vec![]);
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let monitor = text_position(&output, "Open MCU monitor");
+        let main = text_position(&output, "Main MCU");
+        frame(
+            &mut canvas,
+            false,
+            click(main, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(main, egui::PointerButton::Primary, false),
+        );
+        assert!(action.main_mcu.is_none());
+        frame(
+            &mut canvas,
+            false,
+            click(monitor, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(monitor, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(action.mcu_monitor.as_deref(), Some("mega328-2"));
+        assert!(!action.changed);
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let main = text_position(&output, "Main MCU");
+        frame(
+            &mut canvas,
+            true,
+            click(main, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(main, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(main_mcu_uid(&canvas), Some("mega328-1"));
+        canvas.set_active_device_id(action.main_mcu);
+        assert_eq!(main_mcu_uid(&canvas), Some("mega328-2"));
+        canvas.scene_mut().items_mut()[0].selected = true;
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let text = painted_text(&output);
+        assert!(
+            !text
+                .iter()
+                .any(|text| text == "Main MCU" || text == "Open MCU monitor")
+        );
+    }
+
+    #[test]
+    fn mcu_file_actions_target_one_device_and_preserve_existing_exports() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("cs-engine")
+            .join("tests")
+            .join("fixtures")
+            .join("components")
+            .join("AVR")
+            .join("AVR")
+            .join("register_test.sim1");
+        let mut canvas = Canvas::new();
+        canvas
+            .load_circ1(
+                r#"<circuit version="1.0.0">
+<item itemtype="Mcu" CircId="mega328-1" saveEepr="true" eeprom="1,2," />
+<item itemtype="Mcu" CircId="mega328-2" saveEepr="true" eeprom="3,4," />
+</circuit>"#,
+                Some(fixture.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let original = canvas.to_circ1();
+        let directory = env::temp_dir().join(format!(
+            "cs-egui-mcu-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&directory).unwrap();
+        let firmware = directory.join("firmware.hex");
+        let data = directory.join("input.data");
+        let export = directory.join("output.data");
+        let binary = directory.join("output.bin");
+        let invalid = directory.join("invalid.hex");
+        fs::write(&firmware, ":020000000000FE\n:00000001FF\n").unwrap();
+        fs::write(&data, "25,255,42,").unwrap();
+        fs::write(&invalid, "not firmware").unwrap();
+        let action = |canvas: &mut Canvas, uid, action, path: &Path| {
+            apply_mcu_file_action(canvas, uid, action, path)
+        };
+        assert!(
+            action(
+                &mut canvas,
+                "missing",
+                McuFileAction::LoadFirmware,
+                &firmware
+            )
+            .is_err()
+        );
+        assert!(
+            action(
+                &mut canvas,
+                "mega328-2",
+                McuFileAction::LoadFirmware,
+                &directory.join("missing.hex")
+            )
+            .is_err()
+        );
+        assert!(
+            action(
+                &mut canvas,
+                "mega328-2",
+                McuFileAction::LoadFirmware,
+                &invalid
+            )
+            .is_err()
+        );
+        assert_eq!(canvas.to_circ1(), original);
+        assert!(!canvas.can_undo());
+        assert!(
+            action(
+                &mut canvas,
+                "mega328-2",
+                McuFileAction::LoadFirmware,
+                &firmware
+            )
+            .unwrap()
+        );
+        assert_eq!(canvas.firmware_path_for("mega328-2").unwrap(), firmware);
+        assert!(canvas.firmware_path_for("mega328-1").is_none());
+        canvas.undo();
+        assert_eq!(canvas.to_circ1(), original);
+        canvas.redo();
+        fs::write(&firmware, ":020000000100FD\n:00000001FF\n").unwrap();
+        assert!(
+            action(
+                &mut canvas,
+                "mega328-2",
+                McuFileAction::ReloadFirmware,
+                &firmware
+            )
+            .unwrap()
+        );
+        let Part::Mcu(mcu) = &canvas.scene().item_by_id("mega328-2").unwrap().kind else {
+            panic!("MCU")
+        };
+        assert_eq!(mcu.mcu.device.flash_word(0), Some(1));
+
+        assert!(action(&mut canvas, "mega328-2", McuFileAction::LoadEeprom, &data).unwrap());
+        let Part::Mcu(mcu) = &canvas.scene().item_by_id("mega328-2").unwrap().kind else {
+            panic!("MCU")
+        };
+        assert_eq!(&mcu.mcu.device.eeprom()[..3], &[25, 255, 42]);
+        let Part::Mcu(other) = &canvas.scene().item_by_id("mega328-1").unwrap().kind else {
+            panic!("MCU")
+        };
+        assert_eq!(&other.mcu.device.eeprom()[..2], &[1, 2]);
+        assert!(!action(&mut canvas, "mega328-2", McuFileAction::SaveEeprom, &export).unwrap());
+        let exported = fs::read(&export).unwrap();
+        assert!(action(&mut canvas, "mega328-2", McuFileAction::SaveEeprom, &export).is_err());
+        assert_eq!(fs::read(&export).unwrap(), exported);
+        assert!(!action(&mut canvas, "mega328-2", McuFileAction::SaveEeprom, &binary).unwrap());
+        assert_eq!(&fs::read(&binary).unwrap()[..3], &[25, 255, 42]);
+        canvas.undo();
+        let Part::Mcu(mcu) = &canvas.scene().item_by_id("mega328-2").unwrap().kind else {
+            panic!("MCU")
+        };
+        assert_eq!(&mcu.mcu.device.eeprom()[..2], &[3, 4]);
+        canvas.redo();
+        let mut reloaded = vec![0; 1024];
+        memdata::load_bytes(&export, &mut reloaded).unwrap();
+        assert_eq!(&reloaded[..3], &[25, 255, 42]);
+        for path in [&firmware, &data, &export, &binary, &invalid] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
     fn simulation_eeprom_is_saved_for_enabled_mcus_and_reloaded() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -4385,6 +6951,7 @@ mod tests {
             original.into(),
             path.to_string_lossy().into_owned(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -4491,6 +7058,7 @@ mod tests {
             saved,
             path.to_string_lossy().into_owned(),
             egui::Context::default(),
+            None,
         )
         .unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -4511,6 +7079,63 @@ mod tests {
         restarted.stop().unwrap();
         restarted.join().unwrap();
         fs::remove_file(saved_path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn untitled_circuit_can_simulate_and_save_without_overwriting() {
+        let directory = env::temp_dir().join(format!(
+            "cs-egui-untitled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("new.circ1");
+        let mut canvas = Canvas::empty();
+        let mut source = canvas.to_circ1();
+        assert!(canvas.scene().is_empty());
+        assert!(!canvas.is_modified());
+        assert!(canvas.add_component_at("Resistor", Point::zero()).items);
+        let mut worker = Worker::start(
+            simulation_source(&canvas, &source),
+            String::new(),
+            egui::Context::default(),
+            None,
+        )
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                sender
+                    .send((
+                        canvas.file_path().map(str::to_owned),
+                        canvas.scene().items().len(),
+                    ))
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (None, 1)
+        );
+        worker.stop().unwrap();
+        worker.join().unwrap();
+
+        fs::write(&path, "existing file").unwrap();
+        assert!(save_circuit_as(&mut canvas, &mut source, None, &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing file");
+        assert!(canvas.is_modified());
+        fs::remove_file(&path).unwrap();
+        save_circuit_as(&mut canvas, &mut source, None, &path).unwrap();
+        assert_eq!(canvas.file_path(), path.to_str());
+        assert!(!canvas.is_modified());
+        let mut loaded = Canvas::empty();
+        load_circuit(&mut loaded, &path).unwrap();
+        assert_eq!(loaded.scene().items().len(), 1);
+        fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 
@@ -4559,10 +7184,10 @@ mod tests {
         assert!(save_circuit(&mut canvas, &mut source, &legacy).is_err());
         assert_eq!(fs::read_to_string(&legacy).unwrap(), original);
 
-        save_circuit_as(&mut canvas, &mut source, &path, &copy).unwrap();
+        save_circuit_as(&mut canvas, &mut source, Some(&path), &copy).unwrap();
         assert!(!canvas.is_modified());
         assert_eq!(canvas.file_path(), copy.to_str());
-        assert!(save_circuit_as(&mut canvas, &mut source, &path, &copy).is_err());
+        assert!(save_circuit_as(&mut canvas, &mut source, Some(&path), &copy).is_err());
         load_circuit(&mut reloaded, &copy).unwrap();
         assert_eq!(
             reloaded
@@ -4876,6 +7501,7 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             path.to_str().unwrap().into(),
             ctx.clone(),
+            None,
         )
         .unwrap();
         let mut captured = false;
@@ -4941,7 +7567,8 @@ mod tests {
         canvas
             .load_circ1(source, Some("joystick.sim1".into()))
             .unwrap();
-        let mut worker = Worker::start(source.into(), "joystick.sim1".into(), ctx.clone()).unwrap();
+        let mut worker =
+            Worker::start(source.into(), "joystick.sim1".into(), ctx.clone(), None).unwrap();
         worker.pause().unwrap();
         let mut captured = false;
         let mut frame = |events| {
@@ -5014,7 +7641,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut canvas = Canvas::new();
         canvas.load_circ1(source, Some("keys.sim1".into())).unwrap();
-        let mut worker = Worker::start(source.into(), "keys.sim1".into(), ctx.clone()).unwrap();
+        let mut worker =
+            Worker::start(source.into(), "keys.sim1".into(), ctx.clone(), None).unwrap();
         worker.pause().unwrap();
         let inspect = |worker: &Worker| {
             let (sender, receiver) = mpsc::channel();
@@ -5195,7 +7823,8 @@ mod tests {
             .load_circ1(source, Some("source.sim1".into()))
             .unwrap();
         canvas.set_center(0.0, 0.0);
-        let mut worker = Worker::start(source.into(), "source.sim1".into(), ctx.clone()).unwrap();
+        let mut worker =
+            Worker::start(source.into(), "source.sim1".into(), ctx.clone(), None).unwrap();
         worker.pause().unwrap();
         let (sender, receiver) = mpsc::channel();
         worker
@@ -5324,7 +7953,9 @@ mod tests {
         let mut viewer = Viewer::new(Canvas::new(), state, false, None).expect("initialize Vello");
         viewer.canvas.set_show_grid(false);
         viewer.canvas.set_view_size(64.0, 64.0);
-        let id = viewer.draw(64, 64, 1.0, None).expect("draw first frame");
+        let id = viewer
+            .draw(64, 64, 1.0, None, None, false)
+            .expect("draw first frame");
         let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("cs-egui-test-readback"),
             size: u64::from(readback_stride(64)) * 64,
@@ -5339,6 +7970,43 @@ mod tests {
             image.pixel(0, 0),
             Some([color.r, color.g, color.b, color.a])
         );
+        let view = View {
+            width: 64,
+            height: 64,
+            dpr: 1.0,
+            logical_width: 64.0,
+            logical_height: 64.0,
+            center: viewer.canvas.viewport().center(),
+            zoom: viewer.canvas.viewport().zoom(),
+        };
+        viewer.draw(64, 64, 1.0, Some(view), None, false).unwrap();
+        viewer.canvas.scene_mut().add_default_resistor(0.0, 0.0);
+        viewer.draw(64, 64, 1.0, Some(view), None, true).unwrap();
+        let texture = &viewer.target.as_ref().unwrap()._texture;
+        let cached =
+            read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read cached texture");
+        assert!((0..64).all(|y| (0..64).all(|x| cached.pixel(x, y) == image.pixel(x, y))));
+        viewer.canvas.mark_full_dirty();
+        viewer.draw(64, 64, 1.0, Some(view), None, true).unwrap();
+        let texture = &viewer.target.as_ref().unwrap()._texture;
+        let updated =
+            read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read updated texture");
+        assert!((0..64).any(|y| (0..64).any(|x| updated.pixel(x, y) != image.pixel(x, y))));
+        viewer.canvas = Canvas::new();
+        viewer.canvas.set_show_grid(false);
+        viewer.canvas.set_view_size(64.0, 64.0);
+        let preview = viewer.canvas.placement_preview("Resistor").unwrap();
+        viewer
+            .draw(64, 64, 1.0, None, Some(&preview), false)
+            .unwrap();
+        let texture = &viewer.target.as_ref().unwrap()._texture;
+        let preview_image =
+            read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read preview texture");
+        let preview_pixels = (0..64)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .filter(|&(x, y)| preview_image.pixel(x, y) != image.pixel(x, y))
+            .count();
+        assert!(preview_pixels > 20, "placement preview was not visible");
 
         let circuit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -5347,11 +8015,223 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("divider.sim1");
+        viewer.canvas = Canvas::empty();
+        viewer.source = Some(viewer.canvas.to_circ1());
+        assert!(
+            viewer
+                .canvas
+                .add_component_at("Resistor", Point::zero())
+                .items
+        );
+        viewer.request_open(circuit_path.clone());
+        assert!(matches!(
+            viewer.pending_action,
+            Some(PendingAction::Open(_))
+        ));
+        let dialog_ctx = egui::Context::default();
+        let dialog_frame = |viewer: &mut Viewer, events| {
+            dialog_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| viewer.show_save_dialogs(ctx),
+            )
+        };
+        let click = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        dialog_frame(&mut viewer, vec![]);
+        let output = dialog_frame(&mut viewer, vec![]);
+        text_position(&output, "Save");
+        let unsaved = viewer.canvas.to_circ1();
+        viewer.finish_save_as(&dialog_ctx, None);
+        assert!(viewer.pending_action.is_some());
+        assert_eq!(viewer.canvas.to_circ1(), unsaved);
+        assert!(viewer.canvas.is_modified());
+        let saved_path = env::temp_dir().join(format!(
+            "cs-egui-first-save-{}-{}.circ1",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        viewer.finish_save_as(&dialog_ctx, Some(saved_path.with_extension("invalid")));
+        assert!(viewer.save_error.is_some());
+        assert!(viewer.pending_action.is_some());
+        assert_eq!(viewer.canvas.to_circ1(), unsaved);
+        viewer.finish_save_as(&dialog_ctx, Some(saved_path.clone()));
+        assert!(saved_path.is_file(), "{:?}", viewer.save_error);
+        assert!(viewer.pending_action.is_none());
+        assert_eq!(viewer.canvas.file_path(), circuit_path.to_str());
+        fs::remove_file(saved_path).unwrap();
+        viewer.canvas.set_show_grid(false);
+        viewer.canvas.set_project_dir(Some("old-project".into()));
+        viewer.request_new();
+        assert!(viewer.pending_action.is_none());
+        assert!(viewer.canvas.file_path().is_none());
+        assert!(viewer.canvas.project_dir().is_none());
+        assert!(viewer.canvas.scene().is_empty());
+        assert!(!viewer.canvas.show_grid());
+        assert!(!viewer.canvas.can_undo());
+        assert!(!viewer.canvas.is_modified());
+        assert_eq!(
+            viewer.source.as_deref(),
+            Some(viewer.canvas.to_circ1().as_str())
+        );
+        viewer.canvas.add_component_at("Resistor", Point::zero());
+        let unsaved_new = viewer.canvas.to_circ1();
+        viewer.request_new();
+        assert!(matches!(viewer.pending_action, Some(PendingAction::New)));
+        dialog_frame(&mut viewer, vec![]);
+        let output = dialog_frame(&mut viewer, vec![]);
+        let cancel_button = text_position(&output, "Cancel");
+        dialog_frame(&mut viewer, click(cancel_button, true));
+        dialog_frame(&mut viewer, click(cancel_button, false));
+        assert!(viewer.pending_action.is_none());
+        assert_eq!(viewer.canvas.to_circ1(), unsaved_new);
+        viewer.request_new();
+        let saved_path = env::temp_dir().join(format!(
+            "cs-egui-new-before-reset-{}-{}.circ1",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        viewer.finish_save_as(&dialog_ctx, Some(saved_path.clone()));
+        assert!(saved_path.is_file(), "{:?}", viewer.save_error);
+        assert!(viewer.pending_action.is_none());
+        assert!(viewer.canvas.scene().is_empty());
+        assert!(viewer.canvas.file_path().is_none());
+        let mut saved = Canvas::empty();
+        load_circuit(&mut saved, &saved_path).unwrap();
+        assert_eq!(saved.scene().items().len(), 1);
+        fs::remove_file(saved_path).unwrap();
+        viewer.canvas.add_component_at("Resistor", Point::zero());
+        viewer.request_new();
+        dialog_frame(&mut viewer, vec![]);
+        let output = dialog_frame(&mut viewer, vec![]);
+        let discard_button = text_position(&output, "Discard");
+        dialog_frame(&mut viewer, click(discard_button, true));
+        dialog_frame(&mut viewer, click(discard_button, false));
+        assert!(viewer.pending_action.is_none());
+        assert!(viewer.canvas.scene().is_empty());
+        assert!(!viewer.canvas.is_modified());
+        viewer.canvas.add_component_at("Resistor", Point::zero());
+        let shortcut_path = env::temp_dir().join(format!(
+            "cs-egui-shortcut-{}-{}.circ1",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        viewer.save_circuit_as(&shortcut_path).unwrap();
+        viewer
+            .canvas
+            .try_set_prop_text_for("Resistor-1", "Resistance".into(), "2 kΩ".into())
+            .unwrap();
+        viewer.document_modified = viewer.canvas.is_modified();
+        let shortcut_ctx = egui::Context::default();
+        let mut egui_frame = eframe::Frame::_new_kittest();
+        let shortcut_input = |key| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let _ = shortcut_ctx.run(shortcut_input(egui::Key::S), |ctx| {
+            eframe::App::update(&mut viewer, ctx, &mut egui_frame);
+        });
+        assert!(!viewer.canvas.is_modified());
+        let mut saved = Canvas::empty();
+        load_circuit(&mut saved, &shortcut_path).unwrap();
+        assert_eq!(
+            saved.scene().items()[0]
+                .kind
+                .get_prop_text("Resistance")
+                .as_deref(),
+            Some("2 kΩ")
+        );
+        viewer
+            .canvas
+            .try_set_prop_text_for("Resistor-1", "Resistance".into(), "3 kΩ".into())
+            .unwrap();
+        viewer.document_modified = viewer.canvas.is_modified();
+        let _ = shortcut_ctx.run(shortcut_input(egui::Key::N), |ctx| {
+            eframe::App::update(&mut viewer, ctx, &mut egui_frame);
+        });
+        assert!(matches!(viewer.pending_action, Some(PendingAction::New)));
+        assert_eq!(viewer.canvas.file_path(), shortcut_path.to_str());
+        viewer.pending_action = None;
+        fs::remove_file(shortcut_path).unwrap();
         viewer.open_file(&circuit_path);
         assert!(viewer.open_error.is_none());
         assert_eq!(viewer.canvas.file_path(), circuit_path.to_str());
         assert!(viewer.fit_on_first_frame);
         let opened = viewer.canvas.to_circ1();
+        viewer.import_dialog = Some(ImportDialog {
+            path: circuit_path.join("missing"),
+            error: None,
+        });
+        let import_frame = |viewer: &mut Viewer, events| {
+            dialog_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| viewer.show_import_dialog(ctx),
+            )
+        };
+        import_frame(&mut viewer, vec![]);
+        let output = import_frame(&mut viewer, vec![]);
+        let import_button = text_position(&output, "Import");
+        import_frame(&mut viewer, click(import_button, true));
+        import_frame(&mut viewer, click(import_button, false));
+        assert!(viewer.import_dialog.as_ref().unwrap().error.is_some());
+        assert_eq!(viewer.canvas.to_circ1(), opened);
+        viewer.import_dialog.as_mut().unwrap().path = circuit_path.clone();
+        let output = import_frame(&mut viewer, vec![]);
+        let import_button = text_position(&output, "Import");
+        import_frame(&mut viewer, click(import_button, true));
+        import_frame(&mut viewer, click(import_button, false));
+        assert!(viewer.import_dialog.is_none());
+        assert!(viewer.document_modified);
+        assert_eq!(viewer.canvas.scene().items().len(), 10);
+        viewer.canvas.undo();
+        viewer.document_modified = viewer.canvas.is_modified();
+        assert_eq!(viewer.canvas.to_circ1(), opened);
+        assert!(!viewer.document_modified);
         viewer.show_properties = true;
         viewer.open_file(&circuit_path.join("missing"));
         assert!(viewer.open_error.is_some());
@@ -5390,7 +8270,12 @@ mod tests {
         viewer.document_modified = viewer.canvas.is_modified();
         assert!(!viewer.document_modified);
         viewer.canvas.zoom_to_fit();
-        assert_eq!(viewer.draw(64, 64, 1.0, None).expect("draw circuit"), id);
+        assert_eq!(
+            viewer
+                .draw(64, 64, 1.0, None, None, false)
+                .expect("draw circuit"),
+            id
+        );
         let texture = &viewer.target.as_ref().unwrap()._texture;
         let circuit_image =
             read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read circuit texture");
@@ -5445,7 +8330,12 @@ mod tests {
                 .iter()
                 .any(|entry| entry.text.starts_with("Simulation started:"))
         );
-        assert_eq!(viewer.draw(64, 64, 1.0, Some(live_view)).unwrap(), id);
+        assert_eq!(
+            viewer
+                .draw(64, 64, 1.0, Some(live_view), None, false)
+                .unwrap(),
+            id
+        );
         let texture = &viewer.target.as_ref().unwrap()._texture;
         let live_image =
             read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read live texture");
@@ -5453,6 +8343,24 @@ mod tests {
             (0..64).any(|y| (0..64).any(|x| live_image.pixel(x, y) != image.pixel(x, y))),
             "live circuit was not visible"
         );
+        viewer.simulation_frame.as_mut().unwrap().scene = Scene::new();
+        viewer
+            .draw(64, 64, 1.0, Some(live_view), None, true)
+            .unwrap();
+        let texture = &viewer.target.as_ref().unwrap()._texture;
+        let cached_live =
+            read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read cached frame");
+        assert!(
+            (0..64).all(|y| (0..64).all(|x| cached_live.pixel(x, y) == live_image.pixel(x, y)))
+        );
+        viewer.simulation_frame_revision += 1;
+        viewer
+            .draw(64, 64, 1.0, Some(live_view), None, true)
+            .unwrap();
+        let texture = &viewer.target.as_ref().unwrap()._texture;
+        let next_live =
+            read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read next frame");
+        assert!((0..64).any(|y| (0..64).any(|x| next_live.pixel(x, y) != live_image.pixel(x, y))));
         viewer.open_file(&circuit_path.join("missing"));
         assert!(viewer.open_error.is_some());
         assert!(!viewer.simulation.as_ref().unwrap().is_stopping());
@@ -5466,6 +8374,20 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(viewer.simulation_error.is_none());
+
+        viewer.start_simulation(&ctx);
+        assert!(viewer.simulation.is_some());
+        viewer.request_new();
+        assert!(matches!(viewer.pending_action, Some(PendingAction::New)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while viewer.simulation.is_some() {
+            viewer.poll_simulation(&ctx);
+            assert!(Instant::now() < deadline, "timed out stopping worker");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(viewer.pending_action.is_none());
+        assert!(viewer.canvas.scene().is_empty());
+        assert!(viewer.canvas.file_path().is_none());
 
         let mcu_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -5498,6 +8420,21 @@ mod tests {
             })
             .unwrap();
         receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        viewer.request_new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while viewer.simulation.is_some() {
+            viewer.poll_simulation(&ctx);
+            assert!(Instant::now() < deadline, "timed out stopping worker");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            viewer.simulation_error.is_none(),
+            "{:?}",
+            viewer.simulation_error
+        );
+        assert!(viewer.document_modified);
+        assert!(matches!(viewer.pending_action, Some(PendingAction::New)));
+        assert_eq!(viewer.canvas.scene().items().len(), 1);
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -5512,26 +8449,16 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while viewer.simulation.is_some() {
-            viewer.poll_simulation(&ctx);
-            assert!(Instant::now() < deadline, "timed out stopping worker");
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            viewer.simulation_error.is_none(),
-            "{:?}",
-            viewer.simulation_error
-        );
-        assert!(viewer.document_modified);
         assert!(matches!(viewer.pending_action, Some(PendingAction::Close)));
         assert!(!viewer.allow_close);
 
         assert_eq!(
-            viewer.draw(32, 32, 1.0, None).expect("draw resized frame"),
+            viewer
+                .draw(32, 32, 1.0, None, None, false)
+                .expect("draw resized frame"),
             id
         );
-        assert!(viewer.draw(0, 32, 1.0, None).is_err());
+        assert!(viewer.draw(0, 32, 1.0, None, None, false).is_err());
         assert!(viewer.render_state.renderer.read().texture(&id).is_some());
         let state = viewer.render_state.clone();
         drop(viewer);

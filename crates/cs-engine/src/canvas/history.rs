@@ -142,7 +142,11 @@ impl Canvas {
     }
 
     pub(crate) fn push_undo(&mut self) {
-        self.history.undo.push(self.snapshot());
+        self.push_undo_snapshot(self.snapshot());
+    }
+
+    pub(crate) fn push_undo_snapshot(&mut self, snapshot: Snapshot) {
+        self.history.undo.push(snapshot);
         let cap = self.max_undo();
         while self.history.undo.len() > cap {
             self.history.undo.remove(0);

@@ -1,9 +1,12 @@
 //! Circuit persistence (CIRC1 load/save), firmware uploads, data files, and subcircuits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use crate::canvas::drag::Drag;
 use crate::canvas::events::Change;
@@ -30,6 +33,142 @@ pub struct TunnelGroupInfo {
     pub name: String,
     pub group_count: usize,
     pub existing_groups: BTreeMap<String, usize>,
+}
+
+fn validate_import_xml(source: &str) -> crate::Result<(usize, usize)> {
+    let mut reader = Reader::from_str(source);
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut items = 0;
+    let mut scopes = 0;
+    loop {
+        match reader.read_event() {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let (element, starts) = match event {
+                    Event::Start(element) => (element, true),
+                    Event::Empty(element) => (element, false),
+                    _ => unreachable!(),
+                };
+                let name = element.name();
+                if depth == 0 {
+                    if root_seen || name.as_ref() != b"circuit" {
+                        return Err(crate::Error::Parse("expected a single circuit root".into()));
+                    }
+                    root_seen = true;
+                } else if depth == 1 {
+                    if name.as_ref() == b"item" {
+                        items += 1;
+                    } else if name.as_ref() == b"wirescope" {
+                        scopes += 1;
+                    }
+                }
+                for attr in element.attributes() {
+                    attr.map_err(|error| crate::Error::Parse(error.to_string()))?;
+                }
+                if starts {
+                    depth += 1;
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| crate::Error::Parse("unexpected closing tag".into()))?;
+            }
+            Ok(Event::Eof) => break,
+            Ok(Event::Text(text))
+                if depth == 0 && !text.as_ref().iter().all(u8::is_ascii_whitespace) =>
+            {
+                return Err(crate::Error::Parse("text outside circuit root".into()));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(crate::Error::Parse(error.to_string())),
+        }
+    }
+    if !root_seen || depth != 0 {
+        return Err(crate::Error::Parse("incomplete circuit document".into()));
+    }
+    Ok((items, scopes))
+}
+
+pub(crate) fn validate_circuit_transfer(source: &str) -> crate::Result<()> {
+    let (item_count, scope_count) = validate_import_xml(source)?;
+    let parsed = crate::circ1::load_circ1(source)?;
+    if !parsed.skipped.is_empty() {
+        return Err(crate::Error::Parse(format!(
+            "unsupported components: {}",
+            parsed.skipped.join(", ")
+        )));
+    }
+    if parsed.items.len() + parsed.connectors.len() != item_count
+        || parsed.wire_scopes.len() != scope_count
+    {
+        return Err(crate::Error::Parse(
+            "circuit contains items or scopes that could not be imported".into(),
+        ));
+    }
+    let mut ids = HashSet::new();
+    for item in &parsed.items {
+        if !ids.insert(item.circ_id.as_str()) {
+            return Err(crate::Error::Parse(format!(
+                "duplicate component ID: {}",
+                item.circ_id
+            )));
+        }
+        if item
+            .graphic
+            .source_dir
+            .as_deref()
+            .is_some_and(|dir| !Path::new(dir).is_absolute())
+        {
+            return Err(crate::Error::Parse(
+                "component SourceDir must be an absolute path".into(),
+            ));
+        }
+    }
+    for item in &parsed.items {
+        if item
+            .graphic
+            .links
+            .iter()
+            .any(|id| !ids.contains(id.as_str()))
+        {
+            return Err(crate::Error::Parse(format!(
+                "component {} has a missing link target",
+                item.circ_id
+            )));
+        }
+    }
+    let item_ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    let mut wire_ids = HashSet::new();
+    for wire in &parsed.connectors {
+        if !wire_ids.insert(wire.id.as_str()) {
+            return Err(crate::Error::Parse(format!(
+                "duplicate wire ID: {}",
+                wire.id
+            )));
+        }
+        if !crate::canvas::scene::wires::pin_belongs(&wire.start, &item_ids)
+            || !crate::canvas::scene::wires::pin_belongs(&wire.end, &item_ids)
+        {
+            return Err(crate::Error::Parse(format!(
+                "wire {} has a missing endpoint",
+                wire.id
+            )));
+        }
+    }
+    for scope in &parsed.wire_scopes {
+        if scope
+            .wire_ids
+            .iter()
+            .any(|id| !wire_ids.contains(id.as_str()))
+        {
+            return Err(crate::Error::Parse(format!(
+                "scope {} references a missing wire",
+                scope.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Canvas {
@@ -807,8 +946,18 @@ impl Canvas {
         let Some(it) = self.scene.item_by_id_mut(uid) else {
             return false;
         };
+        let origin = it.source_dir.as_deref().map(Path::new);
+        let circuit_dir = origin.or(circuit_dir.as_deref());
         if let Part::Shape(sh) = &mut it.kind {
-            if Self::resolve_one_shape_image(sh, circuit_dir.as_deref()) {
+            let resolved = if let Some(dir) = origin {
+                let path = dir.join(&sh.image_file);
+                sh.image_pixmap.is_none()
+                    && !sh.image_file.is_empty()
+                    && sh.load_image_from_path(&path, false)
+            } else {
+                Self::resolve_one_shape_image(sh, circuit_dir)
+            };
+            if resolved {
                 self.dirty.mark_full();
                 return true;
             }
@@ -824,9 +973,17 @@ impl Canvas {
         let Some(it) = self.scene.item_by_id_mut(uid) else {
             return false;
         };
+        let origin = it.source_dir.as_deref().map(Path::new);
+        let circuit_dir = origin.or(circuit_dir.as_deref());
         let resolved = match &mut it.kind {
-            Part::SubPackage(sp) => sp.resolve_background(circuit_dir.as_deref()),
-            Part::Subcircuit(subc) => subc.resolve_background(circuit_dir.as_deref()),
+            Part::SubPackage(sp) => match origin {
+                Some(dir) => sp.resolve_background_from_origin(dir),
+                None => sp.resolve_background(circuit_dir),
+            },
+            Part::Subcircuit(subc) => match origin {
+                Some(dir) => subc.resolve_background_from_origin(dir),
+                None => subc.resolve_background(circuit_dir),
+            },
             _ => false,
         };
         if resolved {
@@ -841,15 +998,32 @@ impl Canvas {
             .as_deref()
             .and_then(|cp| Path::new(cp).parent().map(Path::to_path_buf));
         for it in self.scene.items_mut() {
+            let origin = it.source_dir.as_deref().map(Path::new);
+            let circuit_dir = origin.or(circuit_dir.as_deref());
             match &mut it.kind {
                 Part::Shape(sh) => {
-                    Self::resolve_one_shape_image(sh, circuit_dir.as_deref());
+                    if let Some(dir) = origin {
+                        if sh.image_pixmap.is_none() && !sh.image_file.is_empty() {
+                            let path = dir.join(&sh.image_file);
+                            sh.load_image_from_path(&path, false);
+                        }
+                    } else {
+                        Self::resolve_one_shape_image(sh, circuit_dir);
+                    }
                 }
                 Part::SubPackage(sp) => {
-                    sp.resolve_background(circuit_dir.as_deref());
+                    if let Some(dir) = origin {
+                        sp.resolve_background_from_origin(dir);
+                    } else {
+                        sp.resolve_background(circuit_dir);
+                    }
                 }
                 Part::Subcircuit(subc) => {
-                    subc.resolve_background(circuit_dir.as_deref());
+                    if let Some(dir) = origin {
+                        subc.resolve_background_from_origin(dir);
+                    } else {
+                        subc.resolve_background(circuit_dir);
+                    }
                 }
                 _ => {}
             }
@@ -1420,22 +1594,63 @@ impl Canvas {
 
     /// Overlay another circuit at its original coordinates (canvas Import).
     pub fn import_circ1(&mut self, src: &str) -> Change {
-        self.push_undo();
-        match self
-            .scene
-            .paste_circ1_with(src, Point::zero(), &self.search())
-        {
-            Ok(true) => {
-                self.dirty.mark_full();
-                let mut c = Change::edit();
-                c.merge(self.refresh_sim());
-                c
-            }
-            _ => {
-                self.history.undo.pop();
+        match self.try_import_circ1(src) {
+            Ok(change) => change,
+            Err(error) => {
+                crate::logging::log_sim_err(format!("Failed to import circuit: {error}"));
                 Change::default()
             }
         }
+    }
+
+    /// Import a circuit, reporting malformed or empty input without altering history.
+    pub fn try_import_circ1(&mut self, src: &str) -> crate::Result<Change> {
+        let snapshot = self.snapshot();
+        if self
+            .scene
+            .paste_circ1_with(src, Point::zero(), &self.search())?
+        {
+            self.push_undo_snapshot(snapshot);
+            self.dirty.mark_full();
+            let mut c = Change::edit();
+            c.merge(self.refresh_sim());
+            Ok(c)
+        } else {
+            Err(crate::Error::Parse(
+                "circuit contains no items or wires".into(),
+            ))
+        }
+    }
+
+    /// Import a file while retaining the origin of each component's external resources.
+    pub fn import_circuit_path(&mut self, path: impl AsRef<Path>) -> crate::Result<Change> {
+        if self.running.is_some() {
+            return Err(crate::Error::Parse(
+                "cannot import while simulation is running or paused".into(),
+            ));
+        }
+        let path = path::absolute(path)?;
+        let source = fs::read_to_string(&path)?;
+        validate_circuit_transfer(&source)?;
+        let dir = path
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| crate::Error::Parse("source directory is not valid UTF-8".into()))?;
+        let mut search = self.search();
+        search.circuit_dir = Some(PathBuf::from(dir));
+        let incoming = Scene::from_circ1_with_origin(&source, &search, Some(dir))?;
+        let snapshot = self.snapshot();
+        if !self.scene.paste_scene(incoming, Point::zero()) {
+            return Err(crate::Error::Parse(
+                "circuit contains no items or wires".into(),
+            ));
+        }
+        self.push_undo_snapshot(snapshot);
+        self.resolve_shape_images();
+        self.dirty.mark_full();
+        let mut change = Change::edit();
+        change.merge(self.refresh_sim());
+        Ok(change)
     }
 
     pub fn set_file_path(&mut self, path: Option<String>) {
