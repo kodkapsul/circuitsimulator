@@ -143,6 +143,10 @@ enum Command {
     Key(Key),
     ReleaseKeys,
     CurrentSpeed(i32),
+    Animations {
+        logic: bool,
+        current: bool,
+    },
     Registers(Option<String>),
     SerialPort {
         uid: String,
@@ -287,6 +291,12 @@ impl Worker {
     pub fn set_current_speed(&self, slider: i32) -> Result<(), String> {
         self.commands
             .send(Command::CurrentSpeed(slider))
+            .map_err(|error| format!("Simulation worker disconnected: {error}"))
+    }
+
+    pub fn set_animations(&self, logic: bool, current: bool) -> Result<(), String> {
+        self.commands
+            .send(Command::Animations { logic, current })
             .map_err(|error| format!("Simulation worker disconnected: {error}"))
     }
 
@@ -684,6 +694,18 @@ fn run(
             }
             Ok(Command::Key(key)) => key_queue.push_back(key),
             Ok(Command::CurrentSpeed(slider)) => canvas.set_curr_speed_slider(slider),
+            Ok(Command::Animations { logic, current }) => {
+                let mut settings = canvas.circ_settings().clone();
+                settings.animate_logic = logic;
+                settings.animate_curr = current;
+                canvas.set_circ_settings(settings);
+                if let Some(view) = view {
+                    if let Err(error) = publish_frame(&canvas, view, frame, ctx, &telemetry) {
+                        notify(events, ctx, Event::Failed(error));
+                        break;
+                    }
+                }
+            }
             Ok(Command::Registers(uid)) => {
                 let snapshot = match uid.as_deref() {
                     Some(uid) => canvas.mcu_snap_for(uid),
@@ -1216,6 +1238,20 @@ mod tests {
         .expect("start worker");
         worker.set_view(view(0.0)).unwrap();
         wait_event(&worker, |event| matches!(event, Event::Started));
+        worker.set_animations(true, false).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                let settings = canvas.circ_settings();
+                sender
+                    .send((settings.animate_logic, settings.animate_curr))
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (true, false)
+        );
         worker.set_current_speed(300).unwrap();
         let (sender, receiver) = mpsc::channel();
         worker
@@ -1238,6 +1274,28 @@ mod tests {
         assert!(running.fps.unwrap() > 0.0);
         worker.pause().unwrap();
         wait_event(&worker, |event| matches!(event, Event::Paused));
+        let _ = worker.take_frame().unwrap();
+        worker.set_animations(false, true).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                let settings = canvas.circ_settings();
+                sender
+                    .send((
+                        settings.animate_logic,
+                        settings.animate_curr,
+                        canvas.circ_time(),
+                    ))
+                    .unwrap();
+            })
+            .unwrap();
+        let (logic, current, paused_time) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((logic, current), (false, true));
+        let changed_frame = worker
+            .take_frame()
+            .unwrap()
+            .expect("animation change repaints while paused");
+        assert_eq!(changed_frame.simulated_ps, paused_time);
         worker.set_current_speed(150).unwrap();
         let (sender, receiver) = mpsc::channel();
         worker

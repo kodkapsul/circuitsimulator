@@ -13657,6 +13657,42 @@ yanlış: Sabit değerli Kaynak veya bağlayıcı tarafından kontrol edilen.</t
         <translation>AC Tarama...</translation>
     </message>
     <message>
+        <source>AC sweep returned empty or invalid results</source>
+        <translation>AC tarama boş veya geçersiz sonuç döndürdü</translation>
+    </message>
+    <message>
+        <source>AC sweep worker stopped unexpectedly</source>
+        <translation>AC tarama işlemi beklenmedik şekilde durdu</translation>
+    </message>
+    <message>
+        <source>Capturing plot image...</source>
+        <translation>Grafik görüntüsü alınıyor...</translation>
+    </message>
+    <message>
+        <source>Frequencies must be positive and stop must not precede start</source>
+        <translation>Frekanslar pozitif ve bitiş başlangıçtan küçük olmamalı</translation>
+    </message>
+    <message>
+        <source>Invalid start frequency</source>
+        <translation>Geçersiz başlangıç frekansı</translation>
+    </message>
+    <message>
+        <source>Invalid stop frequency</source>
+        <translation>Geçersiz bitiş frekansı</translation>
+    </message>
+    <message>
+        <source>Points per decade must be an integer from 1 to 10000</source>
+        <translation>Dekat başına nokta sayısı 1 ile 10000 arasında bir tam sayı olmalı</translation>
+    </message>
+    <message>
+        <source>Running AC sweep...</source>
+        <translation>AC tarama çalışıyor...</translation>
+    </message>
+    <message>
+        <source>The sweep uses the editor circuit, not live simulation state.</source>
+        <translation>Tarama canlı simülasyon durumunu değil, düzenleyicideki devreyi kullanır.</translation>
+    </message>
+    <message>
         <source>Analog input channel</source>
         <translation>Analog giriş kanalı</translation>
     </message>
@@ -14913,6 +14949,30 @@ Program değişkenlerini listelemek için taslağı derleyin; ELF dosyası gerek
     <message>
         <source>Ctrl+Enter to save</source>
         <translation>Kaydetmek için Ctrl+Enter</translation>
+    </message>
+    <message>
+        <source>Invalid sweep value</source>
+        <translation>Geçersiz tarama değeri</translation>
+    </message>
+    <message>
+        <source>Running DC sweep...</source>
+        <translation>DC tarama çalışıyor...</translation>
+    </message>
+    <message>
+        <source>DC sweep returned empty or invalid results</source>
+        <translation>DC tarama boş veya geçersiz sonuç döndürdü</translation>
+    </message>
+    <message>
+        <source>DC sweep worker stopped unexpectedly</source>
+        <translation>DC tarama işlemi beklenmedik şekilde durdu</translation>
+    </message>
+    <message>
+        <source>Unconverged steps may repeat the last converged value.</source>
+        <translation>Yakınsamayan adımlarda son yakınsayan değer tekrarlanabilir.</translation>
+    </message>
+    <message>
+        <source>No nonzero points to display on the selected logarithmic axes.</source>
+        <translation>Seçilen logaritmik eksenlerde gösterilecek sıfırdan farklı nokta yok.</translation>
     </message>
     <message>
         <source>⌘+Enter to save</source>

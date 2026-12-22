@@ -203,10 +203,25 @@ Open Circuit Settings from the toolbar or Simulation menu to change the canvas
 size, animations, symbols, simulation speed, reactive step and nonlinear iteration
 limit. Changes are undoable and saved in the circuit file. Settings can be edited
 only while simulation is stopped; each setting can be restored to the app default.
+The Simulation menu also toggles logic and current-flow animation while running
+or paused. These settings are saved with the circuit and can be undone after
+the simulation stops.
 During simulation the Simulation Time card shows timing, speed, load, tick FPS and
 the active MCU. Close it or use the Simulation Info toolbar button to toggle it;
 its current-flow animation slider also works while paused. GUI load measures time
 spent in the viewer's update function, excluding asynchronous GPU execution.
+Use Simulation → AC Sweep to analyze a copy of the editor circuit with multiple
+probe pins and an optional reference. The magnitude and phase plots support
+cursor measurements, zooming and CSV/PNG export. While a simulation is running,
+the sweep uses the editor circuit, not the live simulation state.
+Simulation → DC Parameter Sweep / Curve Tracer sweeps a source or passive
+parameter, optionally stepping a second parameter to produce curve families.
+It supports multiple probes, differential voltage, current/voltage/power axes,
+logarithmic scales, cursors, zoom and CSV/PNG export. It likewise analyzes the
+editor circuit rather than a running simulation. The DC solver may repeat the
+last converged operating point when subsequent steps fail to converge; those
+points are not distinguished in the result. The solver adjusts the requested
+step to include both endpoints.
 
 ESP32 co-simulation requires the patched QEMU with the `esp32-cs` machine and
 ESP32 ROM files; a standard or older SimulIDE QEMU is not interchangeable.
@@ -219,7 +234,9 @@ without a CPU readback. Use the wheel to pan vertically, Ctrl/Cmd+wheel to zoom 
 the pointer, or drag with the middle mouse button to pan in both directions.
 Horizontal wheel and touchpad scrolling do not pan the canvas. Zoom buttons are also
 available. Run, Pause, Resume and Stop control a simulation on a separate
-thread; the scene is updated as the simulation advances. The displayed average
+thread from the bottom status bar; the bar also shows the cursor's circuit
+coordinates. A fixed-size cross marks circuit origin (0, 0) on the canvas.
+The scene is updated as the simulation advances. The displayed average
 speed is simulated time divided by active wall-clock time since the session
 started (including initialization but excluding pauses); 100% means real time.
 The average appears after 500 ms of active time, and the target comes from the

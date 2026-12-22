@@ -181,20 +181,29 @@ fn rasterize_icon(name: &str) -> Result<egui::ColorImage, String> {
         .iter()
         .find_map(|(icon_name, bytes)| (*icon_name == name).then_some(*bytes))
         .ok_or_else(|| format!("Component icon not found: {name}"))?;
+    rasterize_svg(name, bytes, 40)
+}
+
+pub(crate) fn rasterize_svg(
+    name: &str,
+    bytes: &[u8],
+    size: u32,
+) -> Result<egui::ColorImage, String> {
     let svg = str::from_utf8(bytes)
-        .map_err(|error| format!("Invalid component icon '{name}': {error}"))?
+        .map_err(|error| format!("Invalid icon '{name}': {error}"))?
         .replace("currentColor", "white");
     let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default())
-        .map_err(|error| format!("Cannot parse component icon '{name}': {error}"))?;
-    let mut pixmap = tiny_skia::Pixmap::new(40, 40)
-        .ok_or_else(|| format!("Cannot allocate component icon '{name}'"))?;
-    let scale = (40.0 / tree.size().width()).min(40.0 / tree.size().height());
-    let x = (40.0 - tree.size().width() * scale) * 0.5;
-    let y = (40.0 - tree.size().height() * scale) * 0.5;
+        .map_err(|error| format!("Cannot parse icon '{name}': {error}"))?;
+    let mut pixmap = tiny_skia::Pixmap::new(size, size)
+        .ok_or_else(|| format!("Cannot allocate icon '{name}'"))?;
+    let dimension = size as f32;
+    let scale = (dimension / tree.size().width()).min(dimension / tree.size().height());
+    let x = (dimension - tree.size().width() * scale) * 0.5;
+    let y = (dimension - tree.size().height() * scale) * 0.5;
     let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, x, y);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     Ok(egui::ColorImage::from_rgba_premultiplied(
-        [40, 40],
+        [size as usize, size as usize],
         pixmap.data(),
     ))
 }

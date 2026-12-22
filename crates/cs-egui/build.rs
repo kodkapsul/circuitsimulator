@@ -34,5 +34,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         .join("component_icons.rs");
     fs::write(&output, source)?;
     println!("cargo:rustc-env=CS_COMPONENT_ICONS={}", output.display());
+
+    let ui_icons = icons.parent().ok_or("missing icon directory")?.join("ui");
+    let mut source = String::from("static UI_ICONS: &[(&str, &[u8])] = &[\n");
+    for name in ["play_arrow.svg", "pause.svg", "stop.svg"] {
+        let path = ui_icons.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("UI icon path is not UTF-8"))?;
+        source.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
+    }
+    source.push_str("];\n");
+    let output =
+        PathBuf::from(env::var_os("OUT_DIR").ok_or("missing output path")?).join("ui_icons.rs");
+    fs::write(&output, source)?;
+    println!("cargo:rustc-env=CS_UI_ICONS={}", output.display());
     Ok(())
 }

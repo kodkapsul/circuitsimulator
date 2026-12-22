@@ -24,20 +24,26 @@ use vello::wgpu::{
 };
 use vello::{AaConfig, RenderParams, Scene};
 
+mod ac_sweep;
 mod circuit_settings;
 mod component_library;
+mod dc_sweep;
 mod peripheral_monitor;
 mod simulation;
 mod simulation_info;
+mod status_bar;
 
+use ac_sweep::AcSweep;
 use circuit_settings::CircuitSettings;
 use component_library::ComponentLibrary;
+use dc_sweep::DcSweep;
 use peripheral_monitor::{MonitorPort, PeripheralMonitors};
 use simulation::{
     Event as SimulationEvent, Frame as SimulationFrame, Key as SimulationKey, Pointer,
     RegisterSnapshot, RegisterValue, View, Worker,
 };
 use simulation_info::SimulationInfo;
+use status_bar::StatusBar;
 
 const MAX_SIMULATION_LOG_ENTRIES: usize = 1_000;
 const REGISTER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -422,6 +428,10 @@ struct Viewer {
     property_editor: PropertyEditor,
     show_circuit_settings: bool,
     circuit_settings: CircuitSettings,
+    ac_sweep: AcSweep,
+    dc_sweep: DcSweep,
+    status_bar: StatusBar,
+    canvas_cursor: Option<Point>,
     clipboard_text: Option<String>,
     editor_error: Option<String>,
     mcu_file_dialog: Option<McuFileDialog>,
@@ -507,6 +517,10 @@ impl Viewer {
             property_editor: PropertyEditor::default(),
             show_circuit_settings: false,
             circuit_settings: CircuitSettings::default(),
+            ac_sweep: AcSweep::default(),
+            dc_sweep: DcSweep::default(),
+            status_bar: StatusBar::default(),
+            canvas_cursor: None,
             clipboard_text: None,
             editor_error: None,
             mcu_file_dialog: None,
@@ -757,6 +771,21 @@ impl Viewer {
         }
         self.monitor_uid = uid;
         self.show_registers = true;
+    }
+
+    fn set_animations(&mut self, logic: bool, current: bool) {
+        if let Some(worker) = &self.simulation {
+            if let Err(error) = worker.set_animations(logic, current) {
+                self.simulation_error = Some(error);
+                return;
+            }
+        }
+        self.circuit_settings.finish(&mut self.canvas);
+        self.canvas.update_circ_settings(|settings| {
+            settings.animate_logic = logic;
+            settings.animate_curr = current;
+        });
+        self.document_modified = self.canvas.is_modified();
     }
 
     fn start_simulation(&mut self, ctx: &egui::Context) {
@@ -1904,6 +1933,10 @@ enum MainMenuAction {
     ToggleConsole,
     ToggleMonitor,
     CircuitSettings,
+    AcSweep,
+    DcSweep,
+    ToggleAnimateLogic,
+    ToggleAnimateCurrent,
     Start,
     PauseResume,
     Stop,
@@ -1926,6 +1959,8 @@ struct MainMenuState {
     started: bool,
     paused: bool,
     stopping: bool,
+    animate_logic: bool,
+    animate_current: bool,
 }
 
 fn file_shortcut(
@@ -2124,6 +2159,22 @@ fn main_menu(ui: &mut egui::Ui, state: &MainMenuState) -> Option<MainMenuAction>
                 MainMenuAction::CircuitSettings,
                 &mut selected,
             );
+            item(
+                ui,
+                &i18n::tr("AC Sweep..."),
+                "",
+                state.can_open && state.has_document,
+                MainMenuAction::AcSweep,
+                &mut selected,
+            );
+            item(
+                ui,
+                &i18n::tr("DC Parameter Sweep..."),
+                "",
+                state.can_open && state.has_document,
+                MainMenuAction::DcSweep,
+                &mut selected,
+            );
             ui.separator();
             item(
                 ui,
@@ -2149,6 +2200,31 @@ fn main_menu(ui: &mut egui::Ui, state: &MainMenuState) -> Option<MainMenuAction>
                 MainMenuAction::Stop,
                 &mut selected,
             );
+            ui.separator();
+            for (label, checked, action) in [
+                (
+                    "Animate Logic",
+                    state.animate_logic,
+                    MainMenuAction::ToggleAnimateLogic,
+                ),
+                (
+                    "Animate Current Flow",
+                    state.animate_current,
+                    MainMenuAction::ToggleAnimateCurrent,
+                ),
+            ] {
+                let mut value = checked;
+                if ui
+                    .add_enabled(
+                        state.can_open && state.has_document && !state.stopping,
+                        egui::Checkbox::new(&mut value, i18n::tr(label)),
+                    )
+                    .clicked()
+                {
+                    selected = Some(action);
+                    ui.close_menu();
+                }
+            }
         });
     });
     selected
@@ -2958,6 +3034,35 @@ fn keyboard_input(
     })
 }
 
+fn paint_canvas_origin(ui: &egui::Ui, canvas: &Canvas, rect: egui::Rect, palette: &Palette) {
+    let origin = canvas.viewport().map_from_circuit(Point::zero());
+    let center = rect.min + egui::vec2(origin.x as f32, origin.y as f32);
+    if !rect.expand(4.0).contains(center) {
+        return;
+    }
+    let color = palette.border;
+    let stroke = egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
+    );
+    let painter = ui.painter_at(rect);
+    painter.line_segment(
+        [center - egui::vec2(4.0, 0.0), center + egui::vec2(4.0, 0.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [center - egui::vec2(0.0, 4.0), center + egui::vec2(0.0, 4.0)],
+        stroke,
+    );
+}
+
+fn canvas_coordinates(canvas: &Canvas, rect: egui::Rect, pos: egui::Pos2) -> Point {
+    let local = pos - rect.min;
+    canvas
+        .viewport()
+        .map_to_circuit(Point::new(f64::from(local.x), f64::from(local.y)))
+}
+
 impl eframe::App for Viewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let update_start = Instant::now();
@@ -3007,10 +3112,14 @@ impl eframe::App for Viewer {
                     .simulation
                     .as_ref()
                     .is_some_and(|worker| worker.is_stopping()),
+            animate_logic: self.canvas.circ_settings().animate_logic,
+            animate_current: self.canvas.circ_settings().animate_curr,
         };
-        let action = egui::TopBottomPanel::top("main_menu")
+        let menu_action = egui::TopBottomPanel::top("main_menu")
             .show(ctx, |ui| main_menu(ui, &menu_state))
             .inner;
+        let status_action = self.status_bar.show(ctx, &menu_state, self.canvas_cursor);
+        let action = menu_action.or(status_action);
         let mut menu_command = None;
         match action {
             Some(MainMenuAction::File(action)) => self.file_action(action, ctx),
@@ -3046,6 +3155,16 @@ impl eframe::App for Viewer {
                 }
             }
             Some(MainMenuAction::CircuitSettings) => self.show_circuit_settings = true,
+            Some(MainMenuAction::AcSweep) => self.ac_sweep.open = true,
+            Some(MainMenuAction::DcSweep) => self.dc_sweep.open = true,
+            Some(MainMenuAction::ToggleAnimateLogic) => self.set_animations(
+                !self.canvas.circ_settings().animate_logic,
+                self.canvas.circ_settings().animate_curr,
+            ),
+            Some(MainMenuAction::ToggleAnimateCurrent) => self.set_animations(
+                self.canvas.circ_settings().animate_logic,
+                !self.canvas.circ_settings().animate_curr,
+            ),
             Some(MainMenuAction::Start) => self.start_simulation(ctx),
             Some(MainMenuAction::PauseResume) => self.toggle_simulation_pause(),
             Some(MainMenuAction::Stop) => self.stop_simulation(),
@@ -3146,40 +3265,6 @@ impl eframe::App for Viewer {
                         self.canvas.redo();
                         self.document_modified = self.canvas.is_modified();
                         self.property_editor = PropertyEditor::default();
-                    }
-                }
-                if self.simulation.is_none() {
-                    if ui
-                        .add_enabled(
-                            self.editor_pointer.is_none()
-                                && self.import_dialog.is_none()
-                                && !self.canvas.scene().drawing()
-                                && self.source.is_some(),
-                            egui::Button::new("Run"),
-                        )
-                        .clicked()
-                    {
-                        self.start_simulation(ctx);
-                    }
-                } else if let Some(worker) = &self.simulation {
-                    if worker.is_stopping() || self.simulation_stopped {
-                        ui.label("Stopping...");
-                    } else {
-                        if self.simulation_started {
-                            let label = if self.simulation_paused {
-                                "Resume"
-                            } else {
-                                "Pause"
-                            };
-                            if ui.button(label).clicked() {
-                                self.toggle_simulation_pause();
-                            }
-                        } else {
-                            ui.label("Starting...");
-                        }
-                        if ui.button("Stop").clicked() {
-                            self.stop_simulation();
-                        }
                     }
                 }
             });
@@ -3423,18 +3508,22 @@ impl eframe::App for Viewer {
             if let Err(error) = self.component_library.refresh(&mut self.canvas) {
                 self.component_library.error = Some(error);
             }
-            if let Some(worker) = &self.simulation {
-                let enabled =
-                    self.simulation_started && !worker.is_stopping() && !self.simulation_stopped;
-                if let Some(speed) = self.simulation_info.show(
-                    ctx,
-                    &self.canvas,
-                    self.simulation_frame.as_ref(),
-                    enabled,
-                ) {
-                    if let Err(error) = worker.set_current_speed(speed) {
-                        self.simulation_error = Some(error);
-                    }
+        }
+        self.ac_sweep
+            .show(ctx, &self.canvas, self.simulation.is_some());
+        self.dc_sweep
+            .show(ctx, &self.canvas, self.simulation.is_some());
+        if let Some(worker) = &self.simulation {
+            let enabled =
+                self.simulation_started && !worker.is_stopping() && !self.simulation_stopped;
+            if let Some(speed) = self.simulation_info.show(
+                ctx,
+                &self.canvas,
+                self.simulation_frame.as_ref(),
+                enabled,
+            ) {
+                if let Err(error) = worker.set_current_speed(speed) {
+                    self.simulation_error = Some(error);
                 }
             }
         }
@@ -3442,6 +3531,9 @@ impl eframe::App for Viewer {
         egui::CentralPanel::default().show(ctx, |ui| {
             let size = ui.available_size();
             if size.x < 1.0 || size.y < 1.0 {
+                if self.canvas_cursor.take().is_some() {
+                    ctx.request_repaint();
+                }
                 self.finish_editor_pointer();
                 if self.pointer_captured {
                     if let Some(worker) = &self.simulation {
@@ -3476,6 +3568,13 @@ impl eframe::App for Viewer {
             });
             if let Err(error) = canvas_input(&mut self.canvas, ui, &response, active_worker) {
                 self.simulation_error = Some(error);
+            }
+            let cursor = response
+                .hover_pos()
+                .map(|pos| canvas_coordinates(&self.canvas, rect, pos));
+            if self.canvas_cursor != cursor {
+                self.canvas_cursor = cursor;
+                ctx.request_repaint();
             }
             let editing_enabled = self.simulation.is_none()
                 && self.pending_action.is_none()
@@ -3672,6 +3771,7 @@ impl eframe::App for Viewer {
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
+                    paint_canvas_origin(ui, &self.canvas, rect, &self.palette);
                     if editing_enabled {
                         let band = self.canvas.band_item_rect();
                         if self.canvas.banding() {
@@ -3763,11 +3863,11 @@ impl eframe::App for Viewer {
                 if let Err(error) = worker.serial_port(request.uid, request.operation) {
                     self.simulation_error = Some(error);
                 }
-                if self.simulation.is_some() {
-                    self.simulation_info
-                        .record_gui_time(update_start, Instant::now());
-                }
             }
+        }
+        if self.simulation.is_some() {
+            self.simulation_info
+                .record_gui_time(update_start, Instant::now());
         }
     }
 }
@@ -3817,6 +3917,56 @@ mod tests {
     use vello::wgpu::{BufferDescriptor, BufferUsages};
 
     use super::*;
+
+    #[test]
+    fn canvas_origin_has_fixed_screen_size_and_cursor_uses_scene_coordinates() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::empty();
+        canvas.set_view_size(400.0, 300.0);
+        canvas.set_center(40.0, -25.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 70.0), egui::vec2(400.0, 300.0));
+        let render = |canvas: &Canvas| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_canvas_origin(ui, canvas, rect, &Palette::light());
+                    });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::LineSegment { points, .. } if shape.clip_rect == rect => {
+                        Some(points)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = render(&canvas);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0][0], egui::pos2(256.0, 245.0));
+        assert_eq!(first[0][0].distance(first[0][1]), 8.0);
+        canvas.set_zoom(3.0);
+        let zoomed = render(&canvas);
+        assert_eq!(zoomed.len(), 2);
+        assert_eq!(zoomed[0][0], egui::pos2(176.0, 295.0));
+        assert_eq!(zoomed[0][0].distance(zoomed[0][1]), 8.0);
+        let target = Point::new(30.0, -10.0);
+        let mapped = canvas.viewport().map_from_circuit(target);
+        let pos = rect.min + egui::vec2(mapped.x as f32, mapped.y as f32);
+        assert_eq!(canvas_coordinates(&canvas, rect, pos), target);
+        canvas.set_center(1000.0, 0.0);
+        assert!(render(&canvas).is_empty());
+    }
 
     #[test]
     fn only_a_move_without_input_can_reuse_the_canvas() {
@@ -3994,6 +4144,21 @@ mod tests {
             click(&ctx, &state, "Circuit Settings..."),
             Some(MainMenuAction::CircuitSettings)
         );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(
+            click(&ctx, &state, "AC Sweep..."),
+            Some(MainMenuAction::AcSweep)
+        );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(
+            click(&ctx, &state, "DC Parameter Sweep..."),
+            Some(MainMenuAction::DcSweep)
+        );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(
+            click(&ctx, &state, &i18n::tr("Animate Logic")),
+            Some(MainMenuAction::ToggleAnimateLogic)
+        );
         state.running = true;
         state.started = true;
         state.can_edit = false;
@@ -4011,6 +4176,16 @@ mod tests {
         assert_eq!(click(&ctx, &state, "Paste"), None);
         assert_eq!(click(&ctx, &state, "Simulation"), None);
         assert_eq!(click(&ctx, &state, "Circuit Settings..."), None);
+        assert_eq!(
+            click(&ctx, &state, "AC Sweep..."),
+            Some(MainMenuAction::AcSweep)
+        );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
+        assert_eq!(
+            click(&ctx, &state, &i18n::tr("Animate Current Flow")),
+            Some(MainMenuAction::ToggleAnimateCurrent)
+        );
+        assert_eq!(click(&ctx, &state, "Simulation"), None);
         assert_eq!(
             click(&ctx, &state, "Pause"),
             Some(MainMenuAction::PauseResume)
@@ -8361,6 +8536,103 @@ mod tests {
         let next_live =
             read_texture(&device, &queue, texture, &buffer, 64, 64).expect("read next frame");
         assert!((0..64).any(|y| (0..64).any(|x| next_live.pixel(x, y) != live_image.pixel(x, y))));
+        let info_ctx = egui::Context::default();
+        let mut info_frame = eframe::Frame::_new_kittest();
+        let mut draw_info = |viewer: &mut Viewer, events| {
+            info_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(viewer, ctx, &mut info_frame),
+            )
+        };
+        let _ = draw_info(&mut viewer, vec![]);
+        let output = draw_info(&mut viewer, vec![]);
+        assert!(painted_text(&output).contains(&i18n::tr("Current Flow Animation Speed")));
+        let button = text_position(&output, &i18n::tr("Simulation Info"));
+        let _ = draw_info(&mut viewer, click(button, true));
+        let output = draw_info(&mut viewer, click(button, false));
+        assert!(!painted_text(&output).contains(&i18n::tr("Current Flow Animation Speed")));
+        let _ = draw_info(&mut viewer, click(button, true));
+        let _ = draw_info(&mut viewer, click(button, false));
+        let output = draw_info(&mut viewer, vec![]);
+        assert!(painted_text(&output).contains(&i18n::tr("Current Flow Animation Speed")));
+        let canvas_rect = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("canvas image");
+        let pointer = canvas_rect.left_bottom() + egui::vec2(30.0, -30.0);
+        let _ = draw_info(&mut viewer, vec![egui::Event::PointerMoved(pointer)]);
+        let output = draw_info(&mut viewer, vec![]);
+        let position = canvas_coordinates(&viewer.canvas, canvas_rect, pointer);
+        assert_eq!(viewer.canvas_cursor, Some(position));
+        assert!(
+            painted_text(&output).contains(&format!("X {:.0}  Y {:.0}", position.x, position.y))
+        );
+        let _ = draw_info(&mut viewer, vec![egui::Event::PointerGone]);
+        let output = draw_info(&mut viewer, vec![]);
+        assert!(painted_text(&output).contains(&"X —  Y —".to_owned()));
+        thread::sleep(Duration::from_millis(1050));
+        let _ = draw_info(&mut viewer, vec![]);
+        let output = draw_info(&mut viewer, vec![]);
+        let text = painted_text(&output);
+        let gui_load = text
+            .iter()
+            .position(|label| *label == i18n::tr("GUI Load:"))
+            .unwrap();
+        assert_ne!(text[gui_load + 1], "—");
+        viewer.ac_sweep.open = true;
+        let _ = draw_info(&mut viewer, vec![]);
+        let output = draw_info(&mut viewer, vec![]);
+        assert!(painted_text(&output).contains(&i18n::tr("Run Sweep")));
+        assert!(painted_text(&output).contains(&i18n::tr(
+            "The sweep uses the editor circuit, not live simulation state."
+        )));
+        viewer.ac_sweep.open = false;
+        viewer.dc_sweep.open = true;
+        let _ = draw_info(&mut viewer, vec![]);
+        let output = draw_info(&mut viewer, vec![]);
+        assert!(painted_text(&output).contains(&i18n::tr("Primary Source:")));
+        assert!(painted_text(&output).contains(&i18n::tr(
+            "The sweep uses the editor circuit, not live simulation state."
+        )));
+        viewer.dc_sweep.open = false;
+        let original_logic = viewer.canvas.circ_settings().animate_logic;
+        let original_current = viewer.canvas.circ_settings().animate_curr;
+        viewer.set_animations(!original_logic, original_current);
+        assert_eq!(viewer.canvas.circ_settings().animate_logic, !original_logic);
+        assert!(viewer.document_modified);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        viewer
+            .simulation
+            .as_ref()
+            .unwrap()
+            .inspect(move |canvas| {
+                sender
+                    .send((
+                        canvas.circ_settings().animate_logic,
+                        canvas.circ_settings().animate_curr,
+                    ))
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (!original_logic, original_current)
+        );
+        viewer.set_animations(original_logic, original_current);
+        viewer.canvas.undo();
+        viewer.canvas.undo();
+        viewer.document_modified = viewer.canvas.is_modified();
         viewer.open_file(&circuit_path.join("missing"));
         assert!(viewer.open_error.is_some());
         assert!(!viewer.simulation.as_ref().unwrap().is_stopping());
