@@ -270,6 +270,8 @@ impl Item {
             val_rot: self.val_rot,
             main_comp: self.main_comp || matches!(&self.kind, Part::Mcu(mcu) if mcu.is_main_comp),
             links: self.links.clone(),
+            invert_pins: None,
+            invert_pins_absolute: true,
             board: self.board,
         }
     }

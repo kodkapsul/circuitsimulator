@@ -93,6 +93,74 @@ fn wire(scene: &mut Scene, a: &str, b: &str) {
 }
 
 #[test]
+fn board_layout_tracks_saved_state_and_history_using_schematic_snapshot() {
+    let mut canvas = Canvas::empty();
+    canvas.set_view_size(800.0, 600.0);
+    let package = canvas.scene_mut().add_subpackage(-120.0, -80.0);
+    let Part::SubPackage(sp) = &mut canvas.scene_mut().item_by_id_mut(&package).unwrap().kind
+    else {
+        panic!("expected SubPackage");
+    };
+    sp.package.subc_type = SubcType::Board;
+    sp.package.logic_symbol = false;
+    sp.package.width = 6;
+    sp.package.height = 5;
+    let led = canvas.scene_mut().add_led(216.0, 40.0);
+    let original = canvas.scene().item_by_id(&led).unwrap().position();
+    canvas.mark_saved();
+    canvas.enter_board_layout(&package);
+    assert!(!canvas.is_modified());
+
+    let drag = |canvas: &mut Canvas, from: Point, to: Point| {
+        let from = canvas.viewport().map_from_circuit(from);
+        let to = canvas.viewport().map_from_circuit(to);
+        canvas.mouse_press(BUTTON_LEFT, from.x, from.y, 0);
+        canvas.mouse_move(to.x, to.y, BUTTON_LEFT, 0);
+        canvas.mouse_release(BUTTON_LEFT, to.x, to.y, 0)
+    };
+    let parked = canvas.scene().item_by_id(&led).unwrap().position();
+    assert!(!drag(&mut canvas, parked, Point::new(-160.0, -80.0)).history);
+    assert!(!canvas.is_modified());
+    let parked = canvas.scene().item_by_id(&led).unwrap().position();
+    assert!(drag(&mut canvas, parked, Point::new(24.0, 16.0)).history);
+    assert!(canvas.is_modified());
+    canvas.undo();
+    assert!(!canvas.is_modified());
+    canvas.redo();
+    assert!(canvas.is_modified());
+    canvas.mark_saved();
+    assert!(!canvas.is_modified());
+    canvas.exit_board_layout();
+    assert!(!canvas.is_modified());
+    assert_eq!(
+        canvas.scene().item_by_id(&led).unwrap().position(),
+        original
+    );
+    assert!(canvas.scene().item_by_id(&led).unwrap().board.is_some());
+}
+
+#[test]
+fn undoing_board_promotion_exits_layout_without_changing_schematic() {
+    let mut canvas = Canvas::empty();
+    let package = canvas.scene_mut().add_subpackage(-120.0, -80.0);
+    let led = canvas.scene_mut().add_led(216.0, 40.0);
+    let original = canvas.to_circ1();
+    canvas.mark_saved();
+    canvas.enter_board_layout(&package);
+    assert!(canvas.is_modified());
+    canvas.undo();
+    assert!(!canvas.is_board_layout());
+    assert_eq!(canvas.to_circ1(), original);
+    assert!(!canvas.is_modified());
+    assert_eq!(
+        canvas.scene().item_by_id(&led).unwrap().position(),
+        Point::new(216.0, 40.0)
+    );
+    canvas.redo();
+    assert!(canvas.is_modified());
+}
+
+#[test]
 fn board_layout_authoring_roundtrip_and_live_led_rendering() {
     // 1. Build a subcircuit with SubPackage + 2 Tunnels + Resistor + Yellow LED.
     let mut sub_canvas = Canvas::empty();

@@ -29,6 +29,8 @@ pub struct View {
     pub logical_height: f64,
     pub center: Point,
     pub zoom: f64,
+    pub show_grid: bool,
+    pub show_component_rect: bool,
 }
 
 pub struct Frame {
@@ -876,6 +878,8 @@ fn run(
                 canvas.set_view_size(next.logical_width, next.logical_height);
                 canvas.set_zoom(next.zoom);
                 canvas.set_center(next.center.x, next.center.y);
+                canvas.set_show_grid(next.show_grid);
+                canvas.set_show_component_rect(next.show_component_rect);
                 view = Some(next);
                 if let Err(error) = publish_frame(&canvas, next, frame, ctx, &telemetry) {
                     notify(events, ctx, Event::Failed(error));
@@ -1039,7 +1043,44 @@ mod tests {
             logical_height: 80.0,
             center: Point::new(center_x, 0.0),
             zoom: 1.0,
+            show_grid: true,
+            show_component_rect: false,
         }
+    }
+
+    #[test]
+    fn worker_applies_canvas_display_preferences_while_running_and_paused() {
+        let source = r#"<circuit version="1.0.0">
+<item itemtype="Resistor" CircId="R-1" Resistance="1 kΩ" />
+</circuit>"#;
+        let mut worker =
+            Worker::start(source.into(), String::new(), egui::Context::default(), None).unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        for paused in [false, true] {
+            if paused {
+                worker.pause().unwrap();
+                wait_event(&worker, |event| matches!(event, Event::Paused));
+            }
+            let mut selected = view(0.0);
+            selected.show_grid = paused;
+            selected.show_component_rect = !paused;
+            worker.set_view(selected).unwrap();
+            let (sender, receiver) = mpsc::channel();
+            worker
+                .inspect(move |canvas| {
+                    sender
+                        .send((canvas.show_grid(), canvas.show_component_rect()))
+                        .unwrap();
+                })
+                .unwrap();
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+                (paused, !paused)
+            );
+        }
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1337,6 +1378,43 @@ mod tests {
         assert!(matches!(event, Event::ExportMemory(Ok(_))));
         assert_eq!(fs::read(&path).unwrap()[0], 0xA5);
         fs::remove_file(path).unwrap();
+        worker.stop().unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Stopped));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn worker_preserves_pin_inversion() {
+        let mut canvas = Canvas::empty();
+        canvas.add_component_at("AndGate", Point::zero());
+        let uid = canvas.scene().items()[0].id.clone();
+        canvas
+            .edit_pin_inverted(&format!("{uid}-in0"), true)
+            .unwrap();
+        let mut worker = Worker::start(
+            canvas.to_circ1(),
+            String::new(),
+            egui::Context::default(),
+            None,
+        )
+        .unwrap();
+        wait_event(&worker, |event| matches!(event, Event::Started));
+        let (sender, receiver) = mpsc::channel();
+        worker
+            .inspect(move |canvas| {
+                let component = canvas.running_circuit().unwrap().comp(&uid).unwrap();
+                let Kind::Gate(gate) = &component.kind else {
+                    panic!("expected gate")
+                };
+                sender
+                    .send((gate.inputs[0].inverted, gate.inputs[1].inverted))
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (true, false)
+        );
         worker.stop().unwrap();
         wait_event(&worker, |event| matches!(event, Event::Stopped));
         worker.join().unwrap();

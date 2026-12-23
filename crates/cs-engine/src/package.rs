@@ -3,8 +3,11 @@
 //! Matches C++ `Chip::getPackages` / `Chip::convertPackage` / `Chip::initPackage`
 //! and `SubPackage` package designer functionality.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use crate::xml_util::{parse_props, parse_xml_props};
 
@@ -301,6 +304,127 @@ pub fn convert_package(pkg_text: &str) -> (String, Package) {
     (pkg_str, pkg)
 }
 
+/// Parse a package for interactive import without silently accepting malformed data.
+pub fn parse_package_xml(source: &str) -> Result<Package, String> {
+    let mut reader = Reader::from_str(source);
+    let mut package = Package::default();
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut ids = HashSet::new();
+    loop {
+        match reader.read_event() {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let (element, start) = match event {
+                    Event::Start(element) => (element, true),
+                    Event::Empty(element) => (element, false),
+                    _ => unreachable!(),
+                };
+                let name = element.name();
+                let root = depth == 0;
+                if root {
+                    if root_seen || !matches!(name.as_ref(), b"package" | b"packageB") {
+                        return Err("Expected one package root element.".into());
+                    }
+                    root_seen = true;
+                } else if depth != 1 || name.as_ref() != b"pin" {
+                    return Err("Unexpected element inside package.".into());
+                }
+                let mut props = Vec::new();
+                for attr in element.attributes() {
+                    let attr = attr.map_err(|error| error.to_string())?;
+                    let key = std::str::from_utf8(attr.key.as_ref())
+                        .map_err(|error| error.to_string())?;
+                    let value = attr
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_err(|error| error.to_string())?
+                        .into_owned();
+                    if value.trim() != value
+                        || value
+                            .chars()
+                            .any(|c| matches!(c, ';' | '&' | '<' | '>' | '"' | '\n' | '\r'))
+                    {
+                        return Err(format!(
+                            "Package attribute '{key}' cannot be represented safely in a circuit."
+                        ));
+                    }
+                    props.push((key.to_owned(), value));
+                }
+                if root {
+                    let mut line = String::from("Package; ");
+                    for (key, value) in &props {
+                        line.push_str(&format!("{key}={value}; "));
+                        if matches!(key.as_str(), "width" | "height") {
+                            let dimension = value
+                                .parse::<i32>()
+                                .map_err(|_| format!("Invalid package {key}."))?;
+                            if !(1..=128).contains(&dimension) {
+                                return Err(format!("Package {key} must be between 1 and 128."));
+                            }
+                        }
+                        if matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "border"
+                                | "logic_symbol"
+                                | "logicsymbol"
+                                | "custom_color"
+                                | "customcolor"
+                        ) && !matches!(value.as_str(), "true" | "false")
+                        {
+                            return Err(format!("Invalid package {key}."));
+                        }
+                        if matches!(key.to_ascii_lowercase().as_str(), "type" | "subctype")
+                            && !matches!(
+                                value.to_ascii_lowercase().replace("subc", "").as_str(),
+                                "" | "none" | "mcu" | "logic" | "board" | "shield" | "other"
+                            )
+                        {
+                            return Err(format!("Invalid package {key}."));
+                        }
+                    }
+                    package = parse_package_str(&line);
+                } else {
+                    for (key, value) in &props {
+                        if matches!(key.as_str(), "xpos" | "ypos" | "angle" | "length" | "space") {
+                            value
+                                .parse::<i32>()
+                                .map_err(|_| format!("Invalid pin {key}."))?;
+                        }
+                    }
+                    let pin = parse_pin_props(&props);
+                    if pin.id.is_empty() || !ids.insert(pin.id.clone()) {
+                        return Err(format!("Missing or duplicate pin ID '{}'.", pin.id));
+                    }
+                    if parse_package_pins(&package_pins_to_prop(std::slice::from_ref(&pin)))
+                        != [pin.clone()]
+                    {
+                        return Err(format!(
+                            "Pin '{}' cannot be represented safely in a circuit.",
+                            pin.id
+                        ));
+                    }
+                    package.pins.push(pin);
+                }
+                if start {
+                    depth += 1;
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.checked_sub(1).ok_or("Unexpected closing element.")?;
+            }
+            Ok(Event::Text(text)) if !text.as_ref().iter().all(u8::is_ascii_whitespace) => {
+                return Err("Unexpected text in package.".into());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(format!("Invalid package XML: {error}")),
+        }
+    }
+    if !root_seen || depth != 0 {
+        return Err("Incomplete package document.".into());
+    }
+    Ok(package)
+}
+
 /// C++ `Chip::initPackage` over the converted `Package; …\nPin; …` text.
 pub fn parse_package_str(pkg_str: &str) -> Package {
     let mut pkg = Package::default();
@@ -392,9 +516,19 @@ pub fn package_to_xml(pkg: &Package) -> String {
     };
 
     out.push_str(&format!(
-        "<packageB name=\"{}\" width=\"{}\" height=\"{}\" background=\"{}\" custom_color=\"{}\" bckgndcolor=\"{}\" border=\"{}\" type=\"{}\" logic_symbol=\"{}\" >\n\n",
+        "<packageB name=\"{}\" width=\"{}\" height=\"{}\" background=\"{}\" custom_color=\"{}\" bckgndcolor=\"{}\" border=\"{}\" type=\"{}\" logic_symbol=\"{}\"",
         pkg.name, pkg.width, pkg.height, pkg.background, custom_color_str, bg_color, border_str, pkg.subc_type.as_str(), ls_str
     ));
+    if !pkg.bckgnd_data.is_empty() {
+        let data = pkg
+            .bckgnd_data
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        out.push_str(&format!(" bckgnddata=\"{data}\""));
+    }
+    out.push_str(" >\n\n");
 
     for pin in &pkg.pins {
         let ptype = if pin.unused() {

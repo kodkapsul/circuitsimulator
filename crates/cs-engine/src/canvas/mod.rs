@@ -28,7 +28,7 @@ mod wire;
 pub(crate) mod wire_tool;
 
 pub use crate::CircSettings;
-use crate::components::{ResizeAnchor, ResizeCorner};
+use crate::components::{ComponentChange, ResizeAnchor, ResizeCorner};
 use crate::debug::DebugSession;
 use crate::elements::Kind;
 use crate::instruments::{self, SCOPE_CHANNELS, SCOPE_TIME_DIV_DEFAULT, WireScope};
@@ -1396,11 +1396,11 @@ impl Canvas {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.scene.to_circ1() != self.saved_circ1
+        self.to_circ1() != self.saved_circ1
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved_circ1 = self.scene.to_circ1();
+        self.saved_circ1 = self.to_circ1();
     }
 
     /// Force `is_modified()` to return `true` (e.g. when the backing file was
@@ -1848,6 +1848,37 @@ impl Canvas {
 
     pub fn is_pin_inverted(&self, pin_id: &str) -> bool {
         self.scene.is_pin_inverted(pin_id)
+    }
+
+    pub fn edit_pin_inverted(
+        &mut self,
+        pin_id: &str,
+        inverted: bool,
+    ) -> Result<Change, &'static str> {
+        if self.sim_running() || self.sim_paused() || self.running.is_some() {
+            return Err("Pins cannot be edited while simulation is active");
+        }
+        if self.board_layout.is_some() {
+            return Err("Pin editing is unavailable in board layout");
+        }
+        if !self.scene.supports_pin_inversion(pin_id) {
+            return Err("Pin inversion is not supported for this pin");
+        }
+        if self.scene.is_pin_inverted(pin_id) == inverted {
+            return Ok(Change::default());
+        }
+        let uid = self
+            .scene
+            .find_item_for_pin(pin_id)
+            .expect("validated pin")
+            .0
+            .id
+            .clone();
+        let change = self.apply_component_edit(ComponentChange::document(uid), |scene| {
+            scene.set_pin_inverted(pin_id, inverted);
+            true
+        });
+        Ok(change)
     }
 
     pub fn toggle_pin_inverted(&mut self, pin_id: &str) -> Change {

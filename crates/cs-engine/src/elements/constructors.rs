@@ -1025,124 +1025,160 @@ impl Comp {
         }
     }
 
-    pub fn set_pin_inverted(&mut self, pin_id: &str, inverted: bool) {
+    pub fn set_pin_inverted(&mut self, pin_id: &str, inverted: bool) -> Option<bool> {
+        let mut found = None;
         match &mut self.kind {
             Kind::Gate(g) => {
                 for p in &mut g.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if g.output.id == pin_id {
+                    found = Some(g.output.inverted);
                     g.output.set_inverted(inverted);
+                }
+                if let Some(oe) = &mut g.oe {
+                    if oe.id == pin_id {
+                        found = Some(oe.inverted);
+                        oe.set_inverted(inverted);
+                    }
                 }
             }
             Kind::FlipFlop(f) => {
                 if f.d.id == pin_id {
+                    found = Some(f.d.inverted);
                     f.d.set_inverted(inverted);
                 }
                 if f.j.id == pin_id {
+                    found = Some(f.j.inverted);
                     f.j.set_inverted(inverted);
                 }
                 if f.k.id == pin_id {
+                    found = Some(f.k.inverted);
                     f.k.set_inverted(inverted);
                 }
                 if f.t.id == pin_id {
+                    found = Some(f.t.inverted);
                     f.t.set_inverted(inverted);
                 }
                 if f.clk.id == pin_id {
+                    found = Some(f.clk.inverted);
                     f.clk.set_inverted(inverted);
                 }
                 if f.rst.id == pin_id {
+                    found = Some(f.rst.inverted);
                     f.rst.set_inverted(inverted);
                 }
                 if f.set.id == pin_id {
+                    found = Some(f.set.inverted);
                     f.set.set_inverted(inverted);
                 }
                 if f.q.id == pin_id {
+                    found = Some(f.q.inverted);
                     f.q.set_inverted(inverted);
                 }
                 if f.qn.id == pin_id {
+                    found = Some(f.qn.inverted);
                     f.qn.set_inverted(inverted);
                 }
             }
             Kind::Latch(l) => {
                 for p in &mut l.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 for p in &mut l.outputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if l.clk.id == pin_id {
+                    found = Some(l.clk.inverted);
                     l.clk.set_inverted(inverted);
                 }
                 if l.reset.id == pin_id {
+                    found = Some(l.reset.inverted);
                     l.reset.set_inverted(inverted);
                 }
                 if l.oe.id == pin_id {
+                    found = Some(l.oe.inverted);
                     l.oe.set_inverted(inverted);
                 }
             }
             Kind::Mux(m) => {
                 for p in &mut m.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 for p in &mut m.addr_pins {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if let Some(oe) = &mut m.enable {
                     if oe.id == pin_id {
+                        found = Some(oe.inverted);
                         oe.set_inverted(inverted);
                     }
                 }
                 if m.output.id == pin_id {
+                    found = Some(m.output.inverted);
                     m.output.set_inverted(inverted);
                 }
                 if m.out_inverted.id == pin_id {
+                    found = Some(m.out_inverted.inverted);
                     m.out_inverted.set_inverted(inverted);
                 }
             }
             Kind::Demux(d) => {
                 if d.input.id == pin_id {
+                    found = Some(d.input.inverted);
                     d.input.set_inverted(inverted);
                 }
                 for p in &mut d.addr_pins {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if let Some(oe) = &mut d.enable {
                     if oe.id == pin_id {
+                        found = Some(oe.inverted);
                         oe.set_inverted(inverted);
                     }
                 }
                 for p in &mut d.outputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
             }
             Kind::Comparator { state } => {
                 if state.output.id == pin_id {
+                    found = Some(state.output.inverted);
                     state.output.set_inverted(inverted);
+                    state.inverted = inverted;
                 }
             }
             Kind::BcdToDec(b) => {
                 for p in &mut b.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 for p in &mut b.outputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
@@ -1150,83 +1186,105 @@ impl Comp {
             Kind::DecToBcd(d) => {
                 for p in &mut d.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 for p in &mut d.outputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if d.gs.id == pin_id {
+                    found = Some(d.gs.inverted);
                     d.gs.set_inverted(inverted);
                 }
                 if d.eo.id == pin_id {
+                    found = Some(d.eo.inverted);
                     d.eo.set_inverted(inverted);
                 }
                 if d.ei.id == pin_id {
+                    found = Some(d.ei.inverted);
                     d.ei.set_inverted(inverted);
                 }
             }
             Kind::BcdTo7S(b) => {
                 for p in &mut b.inputs {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 for p in &mut b.segments {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
                 if b.lt.id == pin_id {
+                    found = Some(b.lt.inverted);
                     b.lt.set_inverted(inverted);
                 }
                 if b.rbi.id == pin_id {
+                    found = Some(b.rbi.inverted);
                     b.rbi.set_inverted(inverted);
                 }
                 if b.bi_rbo.id == pin_id {
+                    found = Some(b.bi_rbo.inverted);
                     b.bi_rbo.set_inverted(inverted);
                 }
                 if b.rst.id == pin_id {
+                    found = Some(b.rst.inverted);
                     b.rst.set_inverted(inverted);
                 }
             }
             Kind::Counter(c) => {
                 if c.clock.id == pin_id {
+                    found = Some(c.clock.inverted);
                     c.clock.set_inverted(inverted);
                 }
                 if c.reset.id == pin_id {
+                    found = Some(c.reset.inverted);
                     c.reset.set_inverted(inverted);
                 }
                 if c.set.id == pin_id {
+                    found = Some(c.set.inverted);
                     c.set.set_inverted(inverted);
                 }
                 if c.output.id == pin_id {
+                    found = Some(c.output.inverted);
                     c.output.set_inverted(inverted);
                 }
             }
             Kind::BinCounter(b) => {
                 if b.clk_a.id == pin_id {
+                    found = Some(b.clk_a.inverted);
                     b.clk_a.set_inverted(inverted);
                 }
                 if b.r0_1.id == pin_id {
+                    found = Some(b.r0_1.inverted);
                     b.r0_1.set_inverted(inverted);
                 }
                 if b.pin_dir.id == pin_id {
+                    found = Some(b.pin_dir.inverted);
                     b.pin_dir.set_inverted(inverted);
                 }
                 if b.pin_ldp.id == pin_id {
+                    found = Some(b.pin_ldp.inverted);
                     b.pin_ldp.set_inverted(inverted);
                 }
                 if b.pin_rco.id == pin_id {
+                    found = Some(b.pin_rco.inverted);
                     b.pin_rco.set_inverted(inverted);
                 }
                 if b.pin_rbo.id == pin_id {
+                    found = Some(b.pin_rbo.inverted);
                     b.pin_rbo.set_inverted(inverted);
                 }
                 for p in b.data_inputs.iter_mut().chain(b.outputs.iter_mut()) {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
@@ -1246,12 +1304,14 @@ impl Comp {
                 .chain(sr.outputs.iter_mut())
                 {
                     if p.id == pin_id {
+                        found = Some(p.inverted);
                         p.set_inverted(inverted);
                     }
                 }
             }
             _ => {}
         }
+        found
     }
 }
 

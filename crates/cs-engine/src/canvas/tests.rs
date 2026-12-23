@@ -9,6 +9,186 @@ use crate::canvas::geom::to_grid as snap_point;
 use crate::canvas::scene::HitTarget;
 use crate::components::ComponentChange;
 use crate::debug::{BreakReason, DebugSession, SourceLocation};
+use crate::elements::Kind;
+
+#[test]
+fn pin_inversion_round_trips_history_clipboard_and_simulation() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("AndGate", Point::zero());
+    let uid = canvas.scene().items()[0].id.clone();
+    let input = format!("{uid}-in0");
+    let output = format!("{uid}-out");
+    canvas.mark_saved();
+    assert!(!canvas.is_modified());
+    assert!(canvas.scene().supports_pin_inversion(&input));
+    assert!(
+        !canvas
+            .scene()
+            .supports_pin_inversion(&format!("{uid}-missing"))
+    );
+    assert!(canvas.edit_pin_inverted(&input, true).unwrap().history);
+    assert!(canvas.is_modified());
+    assert!(canvas.edit_pin_inverted(&output, true).unwrap().history);
+    assert!(!canvas.edit_pin_inverted(&output, true).unwrap().history);
+    let saved = canvas.to_circ1();
+    assert!(saved.contains("invertPins=\"in0,out,\""));
+    let loaded = Scene::from_circ1(&saved).unwrap();
+    assert!(loaded.is_pin_inverted(&input));
+    assert!(loaded.is_pin_inverted(&output));
+    let mut circuit = loaded.to_circuit();
+    let Kind::Gate(gate) = &mut circuit.comp_mut(&uid).unwrap().kind else {
+        panic!("expected gate")
+    };
+    assert!(!gate.inputs[0].get_inp_state(5.0));
+    assert!(gate.inputs[0].get_inp_state(0.0));
+    gate.output.set_out_state(true);
+    assert_eq!(gate.output.out_volt(), 0.0);
+    gate.output.set_out_state(false);
+    assert_eq!(gate.output.out_volt(), 5.0);
+
+    canvas.undo();
+    assert!(canvas.is_pin_inverted(&input));
+    assert!(!canvas.is_pin_inverted(&output));
+    canvas.redo();
+    assert!(canvas.is_pin_inverted(&output));
+    canvas.scene_mut().select_only(0);
+    let (source, origin) = canvas.selection_for_clipboard().unwrap().unwrap();
+    canvas
+        .paste_from_clipboard(&source, origin, Point::new(120.0, 0.0))
+        .unwrap();
+    let copied = canvas
+        .scene()
+        .items()
+        .iter()
+        .find(|item| item.id != uid)
+        .unwrap();
+    let copied_id = copied.id.clone();
+    assert!(canvas.is_pin_inverted(&format!("{copied_id}-in0")));
+    assert!(canvas.is_pin_inverted(&format!("{copied_id}-out")));
+    canvas.delete_selected();
+    assert!(
+        !canvas
+            .scene()
+            .inverted_pins
+            .contains(&format!("{copied_id}-in0"))
+    );
+    canvas.undo();
+    assert!(canvas.is_pin_inverted(&format!("{copied_id}-in0")));
+}
+
+#[test]
+fn pin_inversion_is_removed_with_dynamic_pins() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("AndGate", Point::zero());
+    let uid = canvas.scene().items()[0].id.clone();
+    let pin = format!("{uid}-in1");
+    canvas.edit_pin_inverted(&pin, true).unwrap();
+    canvas.set_prop_text_for(&uid, "NumInputs".into(), "1".into());
+    assert!(!canvas.scene().inverted_pins.contains(&pin));
+    canvas.undo();
+    assert!(canvas.is_pin_inverted(&pin));
+}
+
+#[test]
+fn pin_inversion_supports_old_and_new_simulide_formats() {
+    let make_source = |rev, pins| {
+        format!(
+            "<circuit version=\"1.0.0\" rev=\"{rev}\">\n<item itemtype=\"NotGate\" CircId=\"NotGate-1\" invertPins=\"{pins}\" />\n</circuit>"
+        )
+    };
+    let old = Scene::from_circ1(&make_source(2300, "out,")).unwrap();
+    assert!(!old.is_pin_inverted("NotGate-1-out"));
+    let new = Scene::from_circ1(&make_source(250602, "out,")).unwrap();
+    assert!(new.is_pin_inverted("NotGate-1-out"));
+    let empty = Scene::from_circ1(&make_source(250602, " ")).unwrap();
+    assert!(!empty.is_pin_inverted("NotGate-1-out"));
+    let round_trip = empty.to_circ1();
+    assert!(round_trip.contains("invertPins=\" \""));
+    assert!(
+        !Scene::from_circ1(&round_trip)
+            .unwrap()
+            .is_pin_inverted("NotGate-1-out")
+    );
+    for source in [make_source(2300, "out,"), make_source(250602, " ")] {
+        let parsed = crate::circ1::load_circ1(&source).unwrap();
+        let circuit = crate::circ1::to_parsed_circuit(parsed);
+        let Kind::Gate(gate) = &circuit.items[0].comp.kind else {
+            panic!("expected gate")
+        };
+        assert!(!gate.output.inverted);
+    }
+}
+
+#[test]
+fn pin_inversion_respects_configured_defaults_and_legacy_fixture() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("AndGate", Point::zero());
+    let uid = canvas.scene().items()[0].id.clone();
+    canvas.set_prop_text_for(&uid, "InvertInputs".into(), "true".into());
+    let pin = format!("{uid}-in0");
+    let other = format!("{uid}-in1");
+    assert!(canvas.is_pin_inverted(&pin));
+    assert!(canvas.is_pin_inverted(&other));
+    canvas.edit_pin_inverted(&pin, false).unwrap();
+    let saved = canvas.to_circ1();
+    assert!(saved.contains("invertPins=\"in1,\""));
+    let loaded = Scene::from_circ1(&saved).unwrap();
+    assert!(!loaded.is_pin_inverted(&pin));
+    assert!(loaded.is_pin_inverted(&other));
+
+    let source = include_str!("..\\..\\tests\\fixtures\\components\\74\\74\\74138.sim1");
+    let parsed = crate::circ1::load_circ1(source).unwrap();
+    let item = parsed
+        .items
+        .iter()
+        .find(|item| item.circ_id == "And Gate-17")
+        .unwrap();
+    assert!(!item.graphic.invert_pins_absolute);
+    assert_eq!(
+        item.graphic.invert_pins.as_deref(),
+        Some(["in0".to_owned(), "in1".to_owned()].as_slice())
+    );
+    let lowered = crate::circ1::to_parsed_circuit(parsed);
+    let item = lowered
+        .items
+        .iter()
+        .find(|item| item.comp.id == "And Gate-17")
+        .unwrap();
+    let Kind::Gate(gate) = &item.comp.kind else {
+        panic!("expected gate")
+    };
+    assert!(gate.inputs[0].inverted && gate.inputs[1].inverted);
+}
+
+#[test]
+fn pin_inversion_rejects_unsupported_and_active_simulation() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("AndGate", Point::zero());
+    let pin = format!("{}-in0", canvas.scene().items()[0].id);
+    let before = canvas.to_circ1();
+    assert!(canvas.edit_pin_inverted("missing-pin", true).is_err());
+    canvas.set_sim_running(true);
+    assert!(canvas.edit_pin_inverted(&pin, true).is_err());
+    canvas.set_sim_running(false);
+    canvas.set_sim_paused(true);
+    assert!(canvas.edit_pin_inverted(&pin, true).is_err());
+    assert_eq!(canvas.to_circ1(), before);
+}
+
+#[test]
+fn pin_inversion_survives_comparator_initialization() {
+    let mut canvas = Canvas::empty();
+    canvas.add_component_at("Comparator", Point::zero());
+    let uid = canvas.scene().items()[0].id.clone();
+    let output = format!("{uid}-out");
+    canvas.edit_pin_inverted(&output, true).unwrap();
+    let mut circuit = canvas.scene().to_circuit();
+    let Kind::Comparator { state } = &mut circuit.comp_mut(&uid).unwrap().kind else {
+        panic!("expected comparator")
+    };
+    state.stamp_init(1);
+    assert!(state.output.inverted);
+}
 
 #[test]
 fn new_component_labels_follow_defaults_and_existing_files_keep_their_visibility() {

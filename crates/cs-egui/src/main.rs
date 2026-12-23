@@ -14,11 +14,12 @@ use cs_engine::components::ShapeKind;
 use cs_engine::i18n;
 use cs_engine::logging::{self, LogEntry};
 use cs_engine::memdata::{self, MEMORY_ROW_BYTES};
+use cs_engine::settings;
 use cs_engine::subcircuit;
 use cs_engine::theme::{ColorId, ColorTheme};
 use eframe::egui::{self, TextureId};
 use eframe::egui_wgpu::RenderState;
-use rfd::FileDialog;
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use vello::wgpu::{
     DownlevelFlags, Extent3d, FilterMode, Texture, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
@@ -26,12 +27,14 @@ use vello::wgpu::{
 use vello::{AaConfig, RenderParams, Scene};
 
 mod ac_sweep;
+mod app_settings;
 mod circuit_settings;
 mod component_library;
 mod dc_sweep;
 mod instruments;
 mod media;
 mod memory;
+mod package_files;
 mod package_pins;
 mod peripheral_monitor;
 mod simulation;
@@ -39,11 +42,12 @@ mod simulation_info;
 mod status_bar;
 
 use ac_sweep::AcSweep;
+use app_settings::AppSettingsPanel;
 use circuit_settings::CircuitSettings;
 use component_library::ComponentLibrary;
 use dc_sweep::DcSweep;
 use instruments::InstrumentWindows;
-use package_pins::PinGenerator;
+use package_pins::{Footprint, PinEditor, PinGenerator};
 use peripheral_monitor::{MonitorPort, PeripheralMonitors};
 use simulation::{
     Event as SimulationEvent, Frame as SimulationFrame, Key as SimulationKey, Pointer,
@@ -121,6 +125,9 @@ enum EditorTarget {
     Wire,
     Band,
     Draft,
+    ExposedSelection,
+    ExposedCancel,
+    BoardLayout,
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +156,12 @@ enum MediaAction {
     LoadAudio,
     LoadImage,
     SaveImage,
+}
+
+#[derive(Clone, Copy)]
+enum PackageFileAction {
+    Load,
+    Save,
 }
 
 impl McuFileAction {
@@ -502,6 +515,7 @@ struct Viewer {
     property_editor: PropertyEditor,
     show_circuit_settings: bool,
     circuit_settings: CircuitSettings,
+    app_settings: AppSettingsPanel,
     ac_sweep: AcSweep,
     dc_sweep: DcSweep,
     instruments: InstrumentWindows,
@@ -512,6 +526,7 @@ struct Viewer {
     editor_error: Option<String>,
     mcu_file_dialog: Option<McuFileDialog>,
     pin_generator: Option<PinGenerator>,
+    pin_editor: Option<PinEditor>,
     import_dialog: Option<ImportDialog>,
     component_library: ComponentLibrary,
     peripheral_monitors: PeripheralMonitors,
@@ -535,7 +550,7 @@ struct Viewer {
 
 impl Viewer {
     fn new(
-        canvas: Canvas,
+        mut canvas: Canvas,
         render_state: RenderState,
         fit: bool,
         source: Option<String>,
@@ -555,6 +570,9 @@ impl Viewer {
             render_state.queue.clone(),
             render_state.adapter.get_info(),
         )?;
+        let preferences = settings::get();
+        canvas.set_show_grid(preferences.draw_grid);
+        canvas.set_show_component_rect(preferences.show_component_rects);
         let document_modified = canvas.is_modified();
         if let Some(path) = canvas.file_path() {
             logging::log_sim(format!("Circuit loaded: {path}"));
@@ -594,6 +612,7 @@ impl Viewer {
             property_editor: PropertyEditor::default(),
             show_circuit_settings: false,
             circuit_settings: CircuitSettings::default(),
+            app_settings: AppSettingsPanel::default(),
             ac_sweep: AcSweep::default(),
             dc_sweep: DcSweep::default(),
             instruments: InstrumentWindows::default(),
@@ -604,6 +623,7 @@ impl Viewer {
             editor_error: None,
             mcu_file_dialog: None,
             pin_generator: None,
+            pin_editor: None,
             import_dialog: None,
             component_library,
             peripheral_monitors,
@@ -652,6 +672,7 @@ impl Viewer {
         self.clipboard_text = None;
         self.editor_error = None;
         self.pin_generator = None;
+        self.pin_editor = None;
         self.document_modified = false;
         self.watched_registers.clear();
         self.watched_mcu_uid = None;
@@ -666,8 +687,10 @@ impl Viewer {
 
     fn new_circuit(&mut self) {
         let show_grid = self.canvas.show_grid();
-        self.canvas = Canvas::empty();
+        let show_component_rect = self.canvas.show_component_rect();
+        self.canvas = new_empty_canvas();
         self.canvas.set_show_grid(show_grid);
+        self.canvas.set_show_component_rect(show_component_rect);
         self.reset_document_state(self.canvas.to_circ1());
         self.fit_on_first_frame = false;
     }
@@ -688,6 +711,7 @@ impl Viewer {
         self.circuit_settings.finish(&mut self.canvas);
         self.mcu_file_dialog = None;
         self.pin_generator = None;
+        self.pin_editor = None;
         self.finish_editor_pointer();
         if self.simulation.is_some() || self.canvas.is_modified() {
             self.pending_action = Some(action);
@@ -878,7 +902,13 @@ impl Viewer {
         self.component_library.cancel();
         self.mcu_file_dialog = None;
         self.pin_generator = None;
+        self.pin_editor = None;
         self.finish_editor_pointer();
+        self.canvas.stop_linking();
+        if self.canvas.is_board_layout() {
+            self.canvas.exit_board_layout();
+            self.document_modified = self.canvas.is_modified();
+        }
         let Some(source) = &self.source else {
             self.simulation_error = Some("Open a circuit before starting simulation".into());
             return;
@@ -1264,6 +1294,81 @@ impl Viewer {
         }
     }
 
+    fn package_file_action(&mut self, uid: &str, action: PackageFileAction) {
+        self.editor_error = None;
+        if matches!(action, PackageFileAction::Load)
+            && (self.simulation.is_some() || self.canvas.sim_running())
+        {
+            self.editor_error = Some("Stop the simulation before loading a package.".into());
+            return;
+        }
+        let picker = FileDialog::new()
+            .set_title(match action {
+                PackageFileAction::Load => "Load Package",
+                PackageFileAction::Save => "Save Package",
+            })
+            .add_filter("Package", &["package"]);
+        let selected = match action {
+            PackageFileAction::Load => picker.pick_file(),
+            PackageFileAction::Save => picker.set_file_name("package.package").save_file(),
+        };
+        let Some(path) = selected else {
+            return;
+        };
+        if matches!(action, PackageFileAction::Load)
+            && MessageDialog::new()
+                .set_title("Load Package")
+                .set_description("Loading replaces the package. Wires connected to removed pins will be removed. You can undo this change.")
+                .set_level(MessageLevel::Warning)
+                .set_buttons(MessageButtons::OkCancel)
+                .show() != MessageDialogResult::Ok
+        {
+            return;
+        }
+        let result = match action {
+            PackageFileAction::Load => {
+                package_files::load(&mut self.canvas, uid, &path, self.simulation.is_some())
+            }
+            PackageFileAction::Save => {
+                package_files::save(&self.canvas, uid, &path).map(|()| false)
+            }
+        };
+        match result {
+            Ok(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Ok(false) => {}
+            Err(error) => self.editor_error = Some(error),
+        }
+    }
+
+    fn apply_footprint(&mut self, uid: &str, footprint: Footprint) {
+        self.editor_error = None;
+        if self.simulation.is_some() || self.canvas.sim_running() {
+            self.editor_error =
+                Some("Stop the simulation before changing the package footprint.".into());
+            return;
+        }
+        if MessageDialog::new()
+            .set_title("Replace package footprint")
+            .set_description("This replaces the package and its pins. Existing connections may move or be removed. You can undo this change.")
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::OkCancel)
+            .show() != MessageDialogResult::Ok
+        {
+            return;
+        }
+        match footprint.apply(&mut self.canvas, uid, self.simulation.is_some()) {
+            Ok(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Ok(false) => {}
+            Err(error) => self.editor_error = Some(error),
+        }
+    }
+
     fn show_pin_generator(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.pin_generator.take() else {
             return;
@@ -1275,6 +1380,20 @@ impl Viewer {
             }
             Some(false) => {}
             None => self.pin_generator = Some(dialog),
+        }
+    }
+
+    fn show_pin_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.pin_editor.take() else {
+            return;
+        };
+        match dialog.show(ctx, &mut self.canvas, self.simulation.is_some()) {
+            Some(true) => {
+                self.document_modified = self.canvas.is_modified();
+                self.property_editor = PropertyEditor::default();
+            }
+            Some(false) => {}
+            None => self.pin_editor = Some(dialog),
         }
     }
 
@@ -1876,7 +1995,7 @@ fn finish_editor_pointer(canvas: &mut Canvas, pointer: &mut Option<EditorPointer
     let Some(pointer) = pointer.take() else {
         return false;
     };
-    if pointer.moving {
+    if pointer.moving || matches!(pointer.target, EditorTarget::BoardLayout) {
         canvas
             .mouse_release(BUTTON_LEFT, pointer.last.x, pointer.last.y, 0)
             .history
@@ -1912,7 +2031,10 @@ fn begin_editor_drag(canvas: &mut Canvas, pointer: &EditorPointer) -> bool {
             canvas.mouse_press(BUTTON_LEFT, origin.x, origin.y, 0);
             canvas.banding()
         }
-        EditorTarget::Draft => false,
+        EditorTarget::Draft
+        | EditorTarget::ExposedSelection
+        | EditorTarget::ExposedCancel
+        | EditorTarget::BoardLayout => false,
     }
 }
 
@@ -1929,6 +2051,7 @@ fn editor_pointer_input(
     let mut changed = false;
     let mut consumed = false;
     let mut request_focus = false;
+    let canvas_has_focus = response.has_focus() || !ui.ctx().wants_keyboard_input();
     ui.input(|input| {
         for event in &input.events {
             match event {
@@ -1943,6 +2066,34 @@ fn editor_pointer_input(
                     let item = Point::new(f64::from(local.x), f64::from(local.y));
                     let scene = canvas.viewport().map_to_circuit(item);
                     let mods = if modifiers.shift { MOD_SHIFT } else { 0 };
+                    if canvas.is_linking_exposed() {
+                        changed |= canvas
+                            .mouse_press(BUTTON_LEFT, item.x, item.y, mods)
+                            .history;
+                        *pointer = Some(EditorPointer {
+                            origin: *pos,
+                            scene,
+                            last: item,
+                            target: EditorTarget::ExposedSelection,
+                            moving: false,
+                        });
+                        request_focus = true;
+                        consumed = true;
+                        continue;
+                    }
+                    if canvas.is_board_layout() {
+                        canvas.mouse_press(BUTTON_LEFT, item.x, item.y, mods);
+                        *pointer = Some(EditorPointer {
+                            origin: *pos,
+                            scene,
+                            last: item,
+                            target: EditorTarget::BoardLayout,
+                            moving: false,
+                        });
+                        request_focus = true;
+                        consumed = true;
+                        continue;
+                    }
                     let drawing = canvas.scene().drawing();
                     let hit = canvas.scene().hit_top(scene);
                     let group_node = matches!(&hit, Some(HitTarget::Body { index })
@@ -2005,6 +2156,19 @@ fn editor_pointer_input(
                     let state = pointer.as_mut().expect("pointer is captured");
                     let local = *pos - response.rect.min;
                     state.last = Point::new(f64::from(local.x), f64::from(local.y));
+                    if matches!(state.target, EditorTarget::BoardLayout) {
+                        canvas.mouse_move(state.last.x, state.last.y, BUTTON_LEFT, 0);
+                        state.moving |= *pos != state.origin;
+                        consumed = true;
+                        continue;
+                    }
+                    if matches!(
+                        state.target,
+                        EditorTarget::ExposedSelection | EditorTarget::ExposedCancel
+                    ) {
+                        consumed = true;
+                        continue;
+                    }
                     if matches!(state.target, EditorTarget::Draft) {
                         if canvas.scene().drawing() {
                             let mods = if input.modifiers.shift { MOD_SHIFT } else { 0 };
@@ -2031,8 +2195,24 @@ fn editor_pointer_input(
                     pressed: false,
                     modifiers,
                     ..
-                } if pointer.is_some() => {
+                } if pointer
+                    .as_ref()
+                    .is_some_and(|state| !matches!(state.target, EditorTarget::ExposedCancel)) =>
+                {
                     let mut state = pointer.take().expect("pointer is captured");
+                    if matches!(state.target, EditorTarget::BoardLayout) {
+                        let local = *pos - response.rect.min;
+                        let x = f64::from(local.x);
+                        let y = f64::from(local.y);
+                        canvas.mouse_move(x, y, BUTTON_LEFT, 0);
+                        changed |= canvas.mouse_release(BUTTON_LEFT, x, y, 0).history;
+                        consumed = true;
+                        continue;
+                    }
+                    if matches!(state.target, EditorTarget::ExposedSelection) {
+                        consumed = true;
+                        continue;
+                    }
                     if matches!(state.target, EditorTarget::Draft) {
                         let local = *pos - response.rect.min;
                         let mods = if modifiers.shift { MOD_SHIFT } else { 0 };
@@ -2079,6 +2259,85 @@ fn editor_pointer_input(
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                     changed |= finish_editor_pointer(canvas, pointer);
                 }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } if canvas.is_linking_exposed()
+                    && pointer.is_none()
+                    && response.hovered()
+                    && response.rect.contains(*pos) =>
+                {
+                    canvas.stop_linking();
+                    let local = *pos - response.rect.min;
+                    let item = Point::new(f64::from(local.x), f64::from(local.y));
+                    *pointer = Some(EditorPointer {
+                        origin: *pos,
+                        scene: canvas.viewport().map_to_circuit(item),
+                        last: item,
+                        target: EditorTarget::ExposedCancel,
+                        moving: false,
+                    });
+                    consumed = true;
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    ..
+                } if pointer
+                    .as_ref()
+                    .is_some_and(|state| matches!(state.target, EditorTarget::ExposedCancel)) =>
+                {
+                    *pointer = None;
+                    consumed = true;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } if canvas.is_board_layout() && canvas_has_focus => {
+                    let captured = pointer
+                        .as_ref()
+                        .map(|state| (state.origin, state.scene, state.last));
+                    changed |= finish_editor_pointer(canvas, pointer);
+                    changed |= canvas.key_press(KEY_ESCAPE, 0).history;
+                    if let Some((origin, scene, last)) = captured {
+                        *pointer = Some(EditorPointer {
+                            origin,
+                            scene,
+                            last,
+                            target: EditorTarget::ExposedSelection,
+                            moving: false,
+                        });
+                    }
+                    consumed = true;
+                }
+                egui::Event::Key {
+                    key: egui::Key::R,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if canvas.is_board_layout()
+                    && canvas_has_focus
+                    && pointer.is_none()
+                    && !modifiers.command
+                    && !modifiers.ctrl
+                    && !modifiers.alt =>
+                {
+                    changed |= canvas.rotate_cw().history;
+                    consumed = true;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } if canvas.is_linking_exposed() && canvas_has_focus => {
+                    canvas.stop_linking();
+                    *pointer = None;
+                    consumed = true;
+                }
                 egui::Event::Key {
                     key: egui::Key::Escape,
                     pressed: true,
@@ -2119,7 +2378,7 @@ fn editor_pointer_input(
     if request_focus {
         response.request_focus();
     }
-    if canvas.scene().drawing() && response.hovered() {
+    if (canvas.scene().drawing() || canvas.is_linking_exposed()) && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     } else if pointer
         .as_ref()
@@ -2211,6 +2470,7 @@ enum MainMenuAction {
     File(FileAction),
     Import,
     ExportImage,
+    AppSettings,
     Quit,
     Edit(EditorCommand),
     SelectAll,
@@ -2354,6 +2614,14 @@ fn main_menu(ui: &mut egui::Ui, state: &MainMenuState) -> Option<MainMenuAction>
                 &mut selected,
             );
             ui.separator();
+            item(
+                ui,
+                "Settings...",
+                "",
+                state.can_open,
+                MainMenuAction::AppSettings,
+                &mut selected,
+            );
             item(ui, "Quit", "", true, MainMenuAction::Quit, &mut selected);
         });
         ui.menu_button("Edit", |ui| {
@@ -2536,6 +2804,11 @@ struct EditorCommandResult {
     sd_card: Option<(String, SdCardAction)>,
     media: Option<(String, MediaAction)>,
     generate_pins: Option<String>,
+    edit_package_pin: Option<(String, String)>,
+    select_exposed: Option<String>,
+    board_layout: Option<String>,
+    package_file: Option<(String, PackageFileAction)>,
+    footprint: Option<(String, Footprint)>,
 }
 
 fn editor_commands(
@@ -2549,6 +2822,8 @@ fn editor_commands(
 ) -> EditorCommandResult {
     let paste_position_id = response.id.with("paste_position");
     let pending_paste_id = response.id.with("pending_paste");
+    let package_pin_id = response.id.with("package_pin_target");
+    let inversion_pin_id = response.id.with("inversion_pin_target");
     let pass = ui.ctx().cumulative_pass_nr();
     if (enabled || monitoring_enabled) && response.clicked_by(egui::PointerButton::Secondary) {
         if let Some(pos) = response.interact_pointer_pos() {
@@ -2558,6 +2833,28 @@ fn editor_commands(
                 .map_to_circuit(Point::new(f64::from(local.x), f64::from(local.y)));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(paste_position_id, scene));
+            let package_pin = match canvas.scene().hit_top(scene) {
+                Some(HitTarget::Pin { index, pin })
+                    if matches!(canvas.scene().items()[index].kind, Part::SubPackage(_)) =>
+                {
+                    pin.id
+                        .strip_prefix(&format!("{}-", pin.item_id))
+                        .map(|local| (pin.item_id.clone(), local.to_owned()))
+                }
+                _ => None,
+            };
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(package_pin_id, package_pin));
+            let inversion_pin = match canvas.scene().hit_top(scene) {
+                Some(HitTarget::Pin { pin, .. })
+                    if canvas.scene().supports_pin_inversion(&pin.id) =>
+                {
+                    Some(pin.id)
+                }
+                _ => None,
+            };
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(inversion_pin_id, inversion_pin));
             match canvas.scene().hit_top(scene) {
                 Some(HitTarget::Body { index })
                 | Some(HitTarget::Label { index, .. })
@@ -2647,6 +2944,12 @@ fn editor_commands(
     let mut sd_action = None;
     let mut media = None;
     let mut generate_pins = None;
+    let mut edit_package_pin = None;
+    let mut select_exposed = None;
+    let mut board_layout = None;
+    let mut invert_pin = None;
+    let mut package_file = None;
+    let mut footprint = None;
     let mut paste_position =
         matches!(command, Some(EditorCommand::RequestPaste)).then(|| canvas.last_scene());
     if response.context_menu_opened() || enabled || monitoring_enabled {
@@ -2654,6 +2957,34 @@ fn editor_commands(
             if !enabled && !monitoring_enabled {
                 ui.close_menu();
                 return;
+            }
+            let pin_target = ui.ctx().data(|data| {
+                data.get_temp::<Option<(String, String)>>(package_pin_id)
+                    .flatten()
+            });
+            if let Some((uid, pin)) = pin_target {
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Edit Pin..."))
+                    .clicked()
+                {
+                    edit_package_pin = Some((uid, pin));
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            let pin_target = ui
+                .ctx()
+                .data(|data| data.get_temp::<Option<String>>(inversion_pin_id).flatten());
+            if let Some(pin) = pin_target {
+                let inverted = canvas.is_pin_inverted(&pin);
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Invert Pin").selected(inverted))
+                    .clicked()
+                {
+                    invert_pin = Some((pin, !inverted));
+                    ui.close_menu();
+                }
+                ui.separator();
             }
             if let Some(uid) = &mcu_uid {
                 if ui
@@ -2798,10 +3129,50 @@ fn editor_commands(
             }
             if let Some(uid) = &package_uid {
                 if ui
+                    .add_enabled(enabled, egui::Button::new("Edit Board Layout"))
+                    .clicked()
+                {
+                    board_layout = Some(uid.clone());
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Select Exposed Components"))
+                    .clicked()
+                {
+                    select_exposed = Some(uid.clone());
+                    ui.close_menu();
+                }
+                for (label, action, active) in [
+                    ("Load Package...", PackageFileAction::Load, enabled),
+                    (
+                        "Save Package...",
+                        PackageFileAction::Save,
+                        monitoring_enabled,
+                    ),
+                ] {
+                    if ui.add_enabled(active, egui::Button::new(label)).clicked() {
+                        package_file = Some((uid.clone(), action));
+                        ui.close_menu();
+                    }
+                }
+                if ui
                     .add_enabled(enabled, egui::Button::new("Generate Pins..."))
                     .clicked()
                 {
                     generate_pins = Some(uid.clone());
+                    ui.close_menu();
+                }
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.menu_button("Footprints", |ui| {
+                        for preset in Footprint::ALL {
+                            if ui.button(preset.label()).clicked() {
+                                footprint = Some((uid.clone(), preset));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+                if footprint.is_some() {
                     ui.close_menu();
                 }
                 ui.separator();
@@ -2943,6 +3314,7 @@ fn editor_commands(
     });
     let mut result = EditorCommandResult {
         attempted: command.is_some()
+            || invert_pin.is_some()
             || mcu_action.is_some()
             || main_mcu.is_some()
             || mcu_monitor.is_some()
@@ -2956,8 +3328,19 @@ fn editor_commands(
         sd_card: sd_action,
         media,
         generate_pins,
+        edit_package_pin,
+        select_exposed,
+        board_layout,
+        package_file,
+        footprint,
         ..Default::default()
     };
+    if let Some((pin, inverted)) = invert_pin {
+        match canvas.edit_pin_inverted(&pin, inverted) {
+            Ok(change) => result.changed = change.history,
+            Err(error) => result.error = Some(error.to_owned()),
+        }
+    }
     match command {
         Some(EditorCommand::Copy | EditorCommand::Cut) => match canvas.selection_for_clipboard() {
             Ok(Some((source, origin))) => {
@@ -3512,7 +3895,8 @@ impl eframe::App for Viewer {
             Ok(Some(path))
                 if self.pending_action.is_none()
                     && self.import_dialog.is_none()
-                    && self.pin_generator.is_none() =>
+                    && self.pin_generator.is_none()
+                    && self.pin_editor.is_none() =>
             {
                 self.request_open(path.to_path_buf())
             }
@@ -3523,12 +3907,16 @@ impl eframe::App for Viewer {
         let blocked = self.pending_action.is_some()
             || self.mcu_file_dialog.is_some()
             || self.pin_generator.is_some()
+            || self.pin_editor.is_some()
             || self.import_dialog.is_some()
             || self.editor_pointer.is_some()
             || self.canvas.scene().drawing();
-        let can_edit = self.simulation.is_none() && !blocked;
+        let can_edit = self.simulation.is_none()
+            && !blocked
+            && !self.canvas.is_linking_exposed()
+            && !self.canvas.is_board_layout();
         let menu_state = MainMenuState {
-            can_open: !blocked,
+            can_open: !blocked && !self.canvas.is_board_layout(),
             can_edit,
             can_save: can_edit && self.source.is_some() && self.document_modified,
             has_document: self.source.is_some(),
@@ -3563,6 +3951,7 @@ impl eframe::App for Viewer {
                 self.import_dialog = Some(ImportDialog::default());
             }
             Some(MainMenuAction::ExportImage) => self.choose_image_export(),
+            Some(MainMenuAction::AppSettings) => self.app_settings.open(),
             Some(MainMenuAction::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(MainMenuAction::Edit(command)) => menu_command = Some(command),
             Some(MainMenuAction::SelectAll) => {
@@ -3663,6 +4052,8 @@ impl eframe::App for Viewer {
                                 && self.import_dialog.is_none()
                                 && self.editor_pointer.is_none()
                                 && !self.canvas.scene().drawing()
+                                && !self.canvas.is_linking_exposed()
+                                && !self.canvas.is_board_layout()
                                 && self.canvas.scene().any_selected(),
                             egui::Button::new("Delete"),
                         )
@@ -3737,6 +4128,37 @@ impl eframe::App for Viewer {
             }
             if self.source.is_some() {
                 ui.label("Experimental: stopping discards runtime state; running may modify external files.");
+            }
+            if self.canvas.is_linking_exposed() {
+                ui.horizontal(|ui| {
+                    ui.label("Select exposed components: click to toggle; click empty space or press Esc to finish.");
+                    if ui.button("Done").clicked() {
+                        self.canvas.stop_linking();
+                    }
+                });
+            }
+            if self.canvas.is_board_layout() {
+                ui.horizontal(|ui| {
+                    ui.label("Board layout: drag components onto the board; press R to rotate.");
+                    let selected = self.canvas.scene().items().iter().any(|item| item.selected);
+                    if ui.add_enabled(selected, egui::Button::new("Rotate")).clicked() {
+                        self.canvas.rotate_cw();
+                        self.document_modified = self.canvas.is_modified();
+                    }
+                    if ui.add_enabled(selected, egui::Button::new("Mirror Vertical")).clicked() {
+                        self.canvas.flip_h();
+                        self.document_modified = self.canvas.is_modified();
+                    }
+                    if ui.add_enabled(selected, egui::Button::new("Mirror Horizontal")).clicked() {
+                        self.canvas.flip_v();
+                        self.document_modified = self.canvas.is_modified();
+                    }
+                    if ui.button("Done").clicked() {
+                        self.finish_editor_pointer();
+                        self.canvas.exit_board_layout();
+                        self.document_modified = self.canvas.is_modified();
+                    }
+                });
             }
             if let Some(frame) = &self.simulation_frame {
                 if let Some(warning) = &frame.warning {
@@ -3932,14 +4354,36 @@ impl eframe::App for Viewer {
             }
             self.show_circuit_settings = open;
         }
+        if self.app_settings.open {
+            if let Some(draft) = self.app_settings.show(ctx) {
+                match settings::try_edit(|current| app_settings::copy_supported(current, &draft)) {
+                    Ok(()) => {
+                        let applied = settings::get();
+                        i18n::set_locale(&applied.language);
+                        self.canvas.set_show_grid(applied.draw_grid);
+                        self.canvas
+                            .set_show_component_rect(applied.show_component_rects);
+                        self.cached_canvas = None;
+                        self.app_settings.open = false;
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        self.app_settings.error = Some(format!("Cannot save settings: {error}"));
+                    }
+                }
+            }
+        }
         let placement_enabled = self.source.is_some()
             && self.simulation.is_none()
             && self.pending_action.is_none()
             && self.mcu_file_dialog.is_none()
             && self.pin_generator.is_none()
+            && self.pin_editor.is_none()
             && self.import_dialog.is_none()
             && self.editor_pointer.is_none()
-            && !self.canvas.scene().drawing();
+            && !self.canvas.scene().drawing()
+            && !self.canvas.is_linking_exposed()
+            && !self.canvas.is_board_layout();
         if self.component_library.show(ctx, placement_enabled) {
             if let Err(error) = self.component_library.refresh(&mut self.canvas) {
                 self.component_library.error = Some(error);
@@ -4052,10 +4496,12 @@ impl eframe::App for Viewer {
                 && self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none();
             let editing_enabled = editing_enabled && self.pin_generator.is_none();
+            let editing_enabled = editing_enabled && self.pin_editor.is_none();
             let editing_enabled = editing_enabled && self.import_dialog.is_none();
             let monitoring_enabled = self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none()
                 && self.pin_generator.is_none()
+                && self.pin_editor.is_none()
                 && self.import_dialog.is_none()
                 && self.editor_pointer.is_none()
                 && !self.canvas.scene().drawing();
@@ -4082,14 +4528,21 @@ impl eframe::App for Viewer {
             let normal_editing = editing_enabled
                 && !placement_consumed
                 && !consumed
-                && !self.canvas.scene().drawing();
+                && !self.canvas.scene().drawing()
+                && !self.canvas.is_linking_exposed()
+                && !self.canvas.is_board_layout();
+            let menu_monitoring = monitoring_enabled
+                && !placement_consumed
+                && !consumed
+                && !self.canvas.is_linking_exposed()
+                && !self.canvas.is_board_layout();
             select_on_click(&mut self.canvas, &response, normal_editing);
             let commands = editor_commands(
                 &mut self.canvas,
                 ui,
                 &response,
                 normal_editing && self.editor_pointer.is_none(),
-                monitoring_enabled && !placement_consumed,
+                menu_monitoring,
                 &mut self.clipboard_text,
                 menu_command,
             );
@@ -4141,13 +4594,44 @@ impl eframe::App for Viewer {
             if let Some(uid) = commands.generate_pins {
                 self.pin_generator = Some(PinGenerator::new(uid));
             }
+            if let Some((uid, pin)) = commands.edit_package_pin {
+                match PinEditor::new(&self.canvas, uid, &pin) {
+                    Ok(editor) => self.pin_editor = Some(editor),
+                    Err(error) => self.editor_error = Some(error),
+                }
+            }
+            if let Some(uid) = commands.select_exposed {
+                self.component_library.cancel();
+                self.canvas.start_linking(&uid);
+                response.request_focus();
+            }
+            if let Some(uid) = commands.board_layout {
+                self.component_library.cancel();
+                self.show_properties = false;
+                self.show_circuit_settings = false;
+                self.ac_sweep.open = false;
+                self.dc_sweep.open = false;
+                self.canvas.enter_board_layout(&uid);
+                self.document_modified = self.canvas.is_modified();
+                response.request_focus();
+            }
+            if let Some((uid, action)) = commands.package_file {
+                self.package_file_action(&uid, action);
+            }
+            if let Some((uid, preset)) = commands.footprint {
+                self.apply_footprint(&uid, preset);
+            }
             let serial_click_enabled = self.pending_action.is_none()
                 && self.mcu_file_dialog.is_none()
                 && self.pin_generator.is_none()
+                && self.pin_editor.is_none()
                 && self.import_dialog.is_none()
                 && self.editor_pointer.is_none()
                 && !self.canvas.scene().drawing()
-                && !placement_consumed;
+                && !placement_consumed
+                && !consumed
+                && !self.canvas.is_linking_exposed()
+                && !self.canvas.is_board_layout();
             if let Some(port) =
                 serial_monitor_on_click(&self.canvas, &response, serial_click_enabled)
             {
@@ -4228,6 +4712,8 @@ impl eframe::App for Viewer {
                 logical_height: f64::from(size.y),
                 center: self.canvas.viewport().center(),
                 zoom: self.canvas.viewport().zoom(),
+                show_grid: self.canvas.show_grid(),
+                show_component_rect: self.canvas.show_component_rect(),
             };
             if let Some(worker) = &self.simulation {
                 if !worker.is_stopping() && !self.simulation_stopped && self.last_view != Some(view)
@@ -4338,6 +4824,7 @@ impl eframe::App for Viewer {
         self.show_save_dialogs(ctx);
         self.show_mcu_file_dialog(ctx);
         self.show_pin_generator(ctx);
+        self.show_pin_editor(ctx);
         self.show_import_dialog(ctx);
         let can_send = self.simulation_started
             && !self.simulation_paused
@@ -4363,13 +4850,27 @@ impl eframe::App for Viewer {
     }
 }
 
+fn new_empty_canvas() -> Canvas {
+    canvas_with_defaults(&settings::get())
+}
+
+fn canvas_with_defaults(preferences: &settings::AppSettings) -> Canvas {
+    let mut canvas = Canvas::empty();
+    canvas.set_circ_settings(preferences.to_circ());
+    canvas.set_show_grid(preferences.draw_grid);
+    canvas.set_show_component_rect(preferences.show_component_rects);
+    canvas.mark_saved();
+    canvas
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let path = args.next().map(PathBuf::from);
     if args.next().is_some() {
         return Err("Usage: cs-egui [circuit file]".into());
     }
-    let mut canvas = Canvas::empty();
+    i18n::set_locale(&settings::get().language);
+    let mut canvas = new_empty_canvas();
     let source = Some(if let Some(path) = path.as_ref() {
         load_circuit(&mut canvas, path)?
     } else {
@@ -4626,6 +5127,11 @@ mod tests {
         assert_eq!(
             click(&ctx, &state, "Save Circuit as Image..."),
             Some(MainMenuAction::ExportImage)
+        );
+        assert_eq!(click(&ctx, &state, "File"), None);
+        assert_eq!(
+            click(&ctx, &state, "Settings..."),
+            Some(MainMenuAction::AppSettings)
         );
         assert_eq!(click(&ctx, &state, "Edit"), None);
         assert_eq!(
@@ -8082,6 +8588,420 @@ mod tests {
     }
 
     #[test]
+    fn inversion_menu_targets_clicked_pin_and_respects_editing_lock() {
+        let mut canvas = Canvas::empty();
+        canvas.add_component_at("AndGate", Point::zero());
+        let pin = format!("{}-in0", canvas.scene().items()[0].id);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let point = canvas.scene().pin_scene(&pin).unwrap();
+        let point = canvas.viewport().map_from_circuit(point);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let menu = text_position(&output, "Invert Pin");
+        frame(
+            &mut canvas,
+            false,
+            click(menu, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(menu, egui::PointerButton::Primary, false),
+        );
+        assert!(!action.changed);
+        assert!(!canvas.is_pin_inverted(&pin));
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let menu = text_position(&output, "Invert Pin");
+        frame(
+            &mut canvas,
+            true,
+            click(menu, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(menu, egui::PointerButton::Primary, false),
+        );
+        assert!(action.changed);
+        assert!(canvas.is_pin_inverted(&pin));
+        assert!(!canvas.is_pin_inverted(&pin.replace("in0", "in1")));
+    }
+
+    #[test]
+    fn package_pin_menu_targets_clicked_pin_and_disables_editing_when_running() {
+        let mut canvas = Canvas::empty();
+        let uid = canvas.scene_mut().add_subpackage(0.0, 0.0);
+        canvas.generate_package_pins(&uid, 4, 4, 0, 0, "pin-", 1, true);
+        let ctx = egui::Context::default();
+        let mut clipboard = None;
+        let mut frame = |canvas: &mut Canvas, enabled, events| {
+            let mut action = EditorCommandResult::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        action = editor_commands(
+                            canvas,
+                            ui,
+                            &response,
+                            enabled,
+                            true,
+                            &mut clipboard,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        frame(&mut canvas, false, vec![]);
+        let point = canvas.scene().pin_scene(&format!("{uid}-pin-1")).unwrap();
+        let point = canvas.viewport().map_from_circuit(point);
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            false,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let edit = text_position(&output, "Edit Pin...");
+        frame(
+            &mut canvas,
+            false,
+            click(edit, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(edit, egui::PointerButton::Primary, false),
+        );
+        assert!(action.edit_package_pin.is_none());
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let edit = text_position(&output, "Edit Pin...");
+        frame(
+            &mut canvas,
+            true,
+            click(edit, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(edit, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(action.edit_package_pin, Some((uid, "pin-1".into())));
+    }
+
+    #[test]
+    fn exposed_selection_clicks_toggle_components_without_editing_canvas() {
+        let mut canvas = Canvas::empty();
+        let package = canvas.scene_mut().add_subpackage(-120.0, 0.0);
+        let other_package = canvas.scene_mut().add_subpackage(-120.0, 120.0);
+        let resistor = canvas.scene_mut().add_default_resistor(40.0, 0.0);
+        let ctx = egui::Context::default();
+        let mut pointer = None;
+        let mut frame = |canvas: &mut Canvas, events| {
+            let mut outcome = (false, false);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        outcome = editor_pointer_input(canvas, ui, &response, &mut pointer, true);
+                        select_on_click(
+                            canvas,
+                            &response,
+                            !outcome.1 && !canvas.is_linking_exposed(),
+                        );
+                    });
+                },
+            );
+            outcome
+        };
+        frame(&mut canvas, vec![]);
+        canvas.start_linking(&package);
+        let other_center = canvas
+            .scene()
+            .item_by_id(&other_package)
+            .unwrap()
+            .hit_rect()
+            .center();
+        let other_point = canvas.viewport().map_from_circuit(other_center);
+        let other_pos = egui::pos2(8.0 + other_point.x as f32, 8.0 + other_point.y as f32);
+        let point = canvas.viewport().map_from_circuit(Point::new(40.0, 0.0));
+        let pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        let click = |pos, button, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(
+            &mut canvas,
+            click(other_pos, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &mut canvas,
+            click(other_pos, egui::PointerButton::Primary, false),
+        );
+        assert!(canvas.is_linking_exposed());
+        assert!(!canvas.scene().item_by_id(&other_package).unwrap().main_comp);
+        let press = frame(&mut canvas, click(pos, egui::PointerButton::Primary, true));
+        let release = frame(&mut canvas, click(pos, egui::PointerButton::Primary, false));
+        assert_eq!(press, (true, true));
+        assert!(release.1);
+        assert!(canvas.scene().item_by_id(&resistor).unwrap().main_comp);
+        assert!(!canvas.scene().drawing());
+        assert_eq!(
+            subcircuit::exposed_items(&canvas.to_circ1())[0].circ_id,
+            resistor
+        );
+        canvas.undo();
+        assert!(!canvas.scene().item_by_id(&resistor).unwrap().main_comp);
+        canvas.redo();
+        assert!(canvas.scene().item_by_id(&resistor).unwrap().main_comp);
+        let pin = canvas
+            .scene()
+            .pin_scene(&format!("{resistor}-lPin"))
+            .unwrap();
+        let point = canvas.viewport().map_from_circuit(pin);
+        let pin_pos = egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32);
+        frame(
+            &mut canvas,
+            click(pin_pos, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &mut canvas,
+            click(pin_pos, egui::PointerButton::Primary, false),
+        );
+        assert!(!canvas.scene().item_by_id(&resistor).unwrap().main_comp);
+        assert!(!canvas.scene().drawing());
+        frame(
+            &mut canvas,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        assert!(!canvas.is_linking_exposed());
+        assert!(
+            frame(
+                &mut canvas,
+                click(pos, egui::PointerButton::Secondary, false)
+            )
+            .1
+        );
+        canvas.start_linking(&package);
+        let empty = egui::pos2(30.0, 30.0);
+        frame(
+            &mut canvas,
+            click(empty, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &mut canvas,
+            click(empty, egui::PointerButton::Primary, false),
+        );
+        assert!(!canvas.is_linking_exposed());
+        canvas.start_linking(&package);
+        frame(&mut canvas, click(pos, egui::PointerButton::Primary, true));
+        frame(&mut canvas, click(pos, egui::PointerButton::Primary, false));
+        assert!(canvas.is_linking_exposed());
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!canvas.is_linking_exposed());
+    }
+
+    #[test]
+    fn board_layout_pointer_moves_rotates_and_finishes_on_focus_loss() {
+        let mut canvas = Canvas::empty();
+        let package = canvas.scene_mut().add_subpackage(-120.0, -80.0);
+        let led = canvas.scene_mut().add_led(216.0, 40.0);
+        let schematic_position = canvas.scene().item_by_id(&led).unwrap().position();
+        let ctx = egui::Context::default();
+        let mut pointer = None;
+        let mut frame = |canvas: &mut Canvas, events| {
+            let mut outcome = (false, false);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = ui.available_size();
+                        canvas.set_view_size(f64::from(size.x), f64::from(size.y));
+                        let (_, response) =
+                            ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                        outcome = editor_pointer_input(canvas, ui, &response, &mut pointer, true);
+                        select_on_click(canvas, &response, !outcome.1 && !canvas.is_board_layout());
+                    });
+                },
+            );
+            outcome
+        };
+        frame(&mut canvas, vec![]);
+        canvas.enter_board_layout(&package);
+        let screen = |canvas: &Canvas, point| {
+            let point = canvas.viewport().map_from_circuit(point);
+            egui::pos2(8.0 + point.x as f32, 8.0 + point.y as f32)
+        };
+        let start = screen(&canvas, canvas.scene().item_by_id(&led).unwrap().position());
+        let end = screen(&canvas, Point::new(16.0, 16.0));
+        frame(
+            &mut canvas,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut canvas, vec![egui::Event::PointerMoved(end)]);
+        assert!(frame(&mut canvas, vec![egui::Event::WindowFocused(false)]).0);
+        assert!(canvas.to_circ1().contains("boardPos="));
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let rotation = canvas.scene().item_by_id(&led).unwrap().rotation;
+        assert_ne!(rotation, 0.0);
+        canvas.undo();
+        assert_ne!(canvas.scene().item_by_id(&led).unwrap().rotation, rotation);
+        canvas.redo();
+        assert_eq!(canvas.scene().item_by_id(&led).unwrap().rotation, rotation);
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!canvas.is_board_layout());
+        assert_eq!(
+            canvas.scene().item_by_id(&led).unwrap().position(),
+            schematic_position
+        );
+        assert!(canvas.scene().item_by_id(&led).unwrap().board.is_some());
+        assert!(!canvas.scene().drawing());
+    }
+
+    #[test]
     fn package_pin_generation_menu_targets_package_and_is_disabled_when_running() {
         let mut canvas = Canvas::empty();
         let uid = canvas.scene_mut().add_subpackage(0.0, 0.0);
@@ -8156,6 +9076,142 @@ mod tests {
             click(generate, egui::PointerButton::Primary, false),
         );
         assert!(action.generate_pins.is_none());
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let expose = text_position(&output, "Select Exposed Components");
+        frame(
+            &mut canvas,
+            false,
+            click(expose, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(expose, egui::PointerButton::Primary, false),
+        );
+        assert!(action.select_exposed.is_none());
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let board = text_position(&output, "Edit Board Layout");
+        frame(
+            &mut canvas,
+            false,
+            click(board, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(board, egui::PointerButton::Primary, false),
+        );
+        assert!(action.board_layout.is_none());
+        let (output, _) = frame(&mut canvas, false, vec![]);
+        let load = text_position(&output, "Load Package...");
+        let save = text_position(&output, "Save Package...");
+        let footprints = text_position(&output, "Footprints");
+        frame(
+            &mut canvas,
+            false,
+            click(footprints, egui::PointerButton::Primary, true),
+        );
+        let (output, action) = frame(
+            &mut canvas,
+            false,
+            click(footprints, egui::PointerButton::Primary, false),
+        );
+        assert!(action.footprint.is_none());
+        assert!(!painted_text(&output).iter().any(|text| text == "DIP-8"));
+        frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(action.package_file.is_none());
+        frame(
+            &mut canvas,
+            false,
+            click(save, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            false,
+            click(save, egui::PointerButton::Primary, false),
+        );
+        assert!(
+            matches!(action.package_file, Some((target, PackageFileAction::Save)) if target == uid)
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let load = text_position(&output, "Load Package...");
+        frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(load, egui::PointerButton::Primary, false),
+        );
+        assert!(
+            matches!(action.package_file, Some((target, PackageFileAction::Load)) if target == uid)
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let footprints = text_position(&output, "Footprints");
+        frame(
+            &mut canvas,
+            true,
+            click(footprints, egui::PointerButton::Primary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(footprints, egui::PointerButton::Primary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let dip = text_position(&output, "DIP-24");
+        frame(
+            &mut canvas,
+            true,
+            click(dip, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(dip, egui::PointerButton::Primary, false),
+        );
+        assert!(matches!(action.footprint, Some((target, Footprint::Dip24)) if target == uid));
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
         let (output, _) = frame(&mut canvas, true, vec![]);
         let generate = text_position(&output, "Generate Pins...");
         frame(
@@ -8169,6 +9225,52 @@ mod tests {
             click(generate, egui::PointerButton::Primary, false),
         );
         assert_eq!(action.generate_pins.as_deref(), Some(uid.as_str()));
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let expose = text_position(&output, "Select Exposed Components");
+        frame(
+            &mut canvas,
+            true,
+            click(expose, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(expose, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(action.select_exposed.as_deref(), Some(uid.as_str()));
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, true),
+        );
+        frame(
+            &mut canvas,
+            true,
+            click(pos, egui::PointerButton::Secondary, false),
+        );
+        let (output, _) = frame(&mut canvas, true, vec![]);
+        let board = text_position(&output, "Edit Board Layout");
+        frame(
+            &mut canvas,
+            true,
+            click(board, egui::PointerButton::Primary, true),
+        );
+        let (_, action) = frame(
+            &mut canvas,
+            true,
+            click(board, egui::PointerButton::Primary, false),
+        );
+        assert_eq!(action.board_layout.as_deref(), Some(uid.as_str()));
     }
 
     #[test]
@@ -9162,6 +10264,8 @@ mod tests {
             logical_height: 64.0,
             center: viewer.canvas.viewport().center(),
             zoom: viewer.canvas.viewport().zoom(),
+            show_grid: viewer.canvas.show_grid(),
+            show_component_rect: viewer.canvas.show_component_rect(),
         };
         viewer.draw(64, 64, 1.0, Some(view), None, false).unwrap();
         viewer.canvas.scene_mut().add_default_resistor(0.0, 0.0);
@@ -9479,6 +10583,8 @@ mod tests {
             logical_height: 64.0,
             center: viewer.canvas.viewport().center(),
             zoom: viewer.canvas.viewport().zoom(),
+            show_grid: viewer.canvas.show_grid(),
+            show_component_rect: viewer.canvas.show_component_rect(),
         };
         viewer
             .simulation

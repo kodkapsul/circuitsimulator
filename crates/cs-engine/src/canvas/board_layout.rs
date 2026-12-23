@@ -205,11 +205,15 @@ impl Canvas {
         let Some(pkg_uid) = self.board_layout.as_ref().map(|s| s.pkg_uid.clone()) else {
             return;
         };
-        let exists = self
-            .scene
-            .item_by_id(&pkg_uid)
-            .is_some_and(|it| matches!(it.kind, Part::SubPackage(_)));
-        if !exists {
+        let is_board = self.scene.item_by_id(&pkg_uid).is_some_and(|it| {
+            matches!(
+                &it.kind,
+                Part::SubPackage(sp)
+                    if matches!(sp.package.subc_type, SubcType::Board | SubcType::Shield)
+                        && !sp.package.logic_symbol
+            )
+        });
+        if !is_board {
             self.board_layout = None;
             return;
         }

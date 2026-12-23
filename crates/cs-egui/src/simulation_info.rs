@@ -182,6 +182,8 @@ mod tests {
                 logical_height: 100.0,
                 center: Point::new(0.0, 0.0),
                 zoom: 1.0,
+                show_grid: true,
+                show_component_rect: false,
             },
             simulated_ps: 1_234_567_890_123,
             average_speed_percent: Some(12.0),

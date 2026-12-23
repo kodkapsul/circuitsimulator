@@ -199,6 +199,15 @@ simulation. Use Open to choose a circuit with the native file picker, or drop
 a circuit file onto the window. Failed loads leave the current circuit unchanged.
 The File, Edit, View and Simulation menus provide access to the available
 operations; the toolbar remains available for common actions.
+File > Settings edits application defaults and canvas display preferences.
+Apply saves them to the shared application settings file; changes to circuit
+and simulation defaults affect new circuits, not the current circuit. Grid and
+component-rectangle visibility apply immediately, including during simulation.
+Frame rate and slope steps take effect at the next simulation start. Reset
+supported settings changes only the controls in this panel and must be applied.
+The interface identifies settings it does not yet support; editor settings,
+theme and font selection, update checks, and canvas scrollbars are unavailable.
+Language changes affect translated UI strings; some interface text remains English.
 Open Circuit Settings from the toolbar or Simulation menu to change the canvas
 size, animations, symbols, simulation speed, reactive step and nonlinear iteration
 limit. Changes are undoable and saved in the circuit file. Settings can be edited
@@ -292,6 +301,37 @@ undone, including wires removed when their pins no longer exist. When appending,
 choose a prefix, start index and sides that do not duplicate existing pin IDs or
 positions. Appending cannot resize the package if that would detach existing
 pins from its boundary.
+The Footprints submenu provides DIP-8, 14, 16, 20, 24, 28 and 40, plus a
+four-input, two-output logic symbol. Choosing one replaces the package after
+confirmation. Wires on retained pin IDs move with their pins; wires on removed
+pins are removed. The operation is undoable and requires simulation to stop.
+Right-click a SubPackage pin and choose Edit Pin to change its ID, label, type
+or geometry, or to delete it. Renaming or deleting a pin removes its attached
+wires; undo restores them. Pin editing is disabled while simulation is running
+or paused.
+SubPackage context menus also load and export `.package` files. Loading replaces
+the current package and may remove wires attached to missing pins; the change
+can be undone. Export creates a new file without overwriting an existing one.
+Relative background images are exported as absolute references; keep those
+files available at that path. Embedded `bckgnddata` images are preserved in
+the circuit and exported package; invalid embedded images are rejected.
+Choose Select Exposed Components from a SubPackage's context menu, then click
+components to toggle which properties are exposed when the circuit is used as
+a subcircuit. Click empty space, right-click, press Esc, or choose Done to finish.
+Each toggle can be undone and is available only while simulation is stopped.
+Choose Edit Board Layout from a SubPackage's context menu to arrange components
+on its board. Drag components onto or off the board, rotate them with R or the
+Rotate button, and use the mirror buttons to flip them. Choose Done or press Esc
+to return to the schematic; Undo and Redo remain available in the toolbar.
+Entering this mode converts a non-board package to a Board, which can be undone.
+Editing and simulation are disabled while the board layout is open, and board
+editing is available only when simulation is stopped. Board placement is stored
+once per component, shared by all SubPackages in the circuit; it does not support
+independent layouts for multiple packages.
+Right-click a supported digital pin and choose Invert Pin to toggle its logic
+polarity. The menu shows its current state; the edit is undoable, survives
+copy/paste and saving, and requires simulation to be stopped. Pin inversion
+symbols on component bodies do not yet reflect every per-pin override.
 Copied components retain their original resource directory as an absolute path.
 Right-click empty canvas space for Paste, Undo (Ctrl+Z), Redo (Ctrl+Y), and
 Import Circuit. Import overlays a `.circ1`, `.sim1`, or `.sim2` file at its

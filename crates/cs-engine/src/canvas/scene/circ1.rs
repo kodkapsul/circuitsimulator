@@ -83,6 +83,13 @@ impl Scene {
                 s.items.push(item);
             }
         }
+        for item in &s.items {
+            for pin in item.pins() {
+                if self.inverted_pins.contains(&pin.id) {
+                    s.inverted_pins.insert(pin.id);
+                }
+            }
+        }
         for w in &self.wires {
             if w.selected
                 && pin_belongs(&w.start_pin, &selected)
@@ -171,6 +178,11 @@ impl Scene {
                     .collect();
             }
             self.add_saved_item(it);
+        }
+        for pin in &incoming.inverted_pins {
+            if let Some(mapped) = remap_pin(pin, &id_map) {
+                self.inverted_pins.insert(mapped);
+            }
         }
         let mut wire_map = HashMap::new();
         for mut w in incoming.wires {
@@ -484,7 +496,26 @@ impl Scene {
                 _ => {}
             }
 
+            let item_id = item.id.clone();
+            let pins = item.pins();
             s.add_saved_item(item);
+            if let Some(inverted) = &it.graphic.invert_pins {
+                let prefix = format!("{item_id}-");
+                for pin in pins {
+                    if let Some(local) = pin.id.strip_prefix(&prefix) {
+                        let listed = inverted.iter().any(|id| id == local);
+                        let override_pin = if it.graphic.invert_pins_absolute {
+                            s.default_sim_pin_inversion(&pin.id)
+                                .is_some_and(|default| default != listed)
+                        } else {
+                            listed
+                        };
+                        if override_pin {
+                            s.inverted_pins.insert(pin.id);
+                        }
+                    }
+                }
+            }
         }
 
         // Infer missing Pos from connector endpoints if any
@@ -541,7 +572,18 @@ impl Scene {
     pub fn to_circ1(&self) -> String {
         let mut item_lines = Vec::with_capacity(self.items.len());
         for it in &self.items {
-            let graphic = it.graphic_attrs();
+            let mut graphic = it.graphic_attrs();
+            let prefix = format!("{}-", it.id);
+            let pins = it.pins();
+            if pins.iter().any(|pin| self.inverted_pins.contains(&pin.id)) {
+                let mut inverted = pins
+                    .into_iter()
+                    .filter(|pin| self.is_pin_inverted(&pin.id))
+                    .filter_map(|pin| pin.id.strip_prefix(&prefix).map(str::to_owned))
+                    .collect::<Vec<_>>();
+                inverted.sort();
+                graphic.invert_pins = Some(inverted);
+            }
             item_lines.push(it.kind.write_item(&it.id, &graphic));
         }
         for h in &self.hidden {

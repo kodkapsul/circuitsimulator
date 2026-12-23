@@ -130,6 +130,8 @@ pub struct GraphicAttrs {
     pub val_rot: i32,
     pub main_comp: bool,
     pub links: Vec<String>,
+    pub invert_pins: Option<Vec<String>>,
+    pub invert_pins_absolute: bool,
     pub board: Option<BoardPlacement>,
 }
 
@@ -151,6 +153,8 @@ impl Default for GraphicAttrs {
             val_rot: 0,
             main_comp: false,
             links: Vec::new(),
+            invert_pins: None,
+            invert_pins_absolute: true,
             board: None,
         }
     }
@@ -211,6 +215,14 @@ impl GraphicAttrs {
         if !self.links.is_empty() {
             s.push_str(&format!(" Links=\"{},\"", self.links.join(",")));
         }
+        if let Some(pins) = &self.invert_pins {
+            let value = if pins.is_empty() {
+                " ".to_owned()
+            } else {
+                format!("{},", pins.join(","))
+            };
+            s.push_str(&format!(" invertPins=\"{}\"", escape_xml_attr(&value)));
+        }
         if let Some(b) = self.board {
             s.push_str(&format!(" boardPos=\"{}\"", fmt_pos(b.x, b.y)));
             if b.rotation != 0.0 {
@@ -258,6 +270,9 @@ impl GraphicAttrs {
         g.links = prop(attrs, "Links")
             .map(parse_links_attr)
             .unwrap_or_default();
+        g.invert_pins = prop(attrs, "invertPins")
+            .map(unescape_xml_attr)
+            .map(|value| parse_links_attr(&value));
         g.board = parse_board_placement(attrs);
         g
     }
@@ -297,6 +312,7 @@ fn is_graphic_attr(name: &str) -> bool {
             | "valLabRot"
             | "mainComp"
             | "Links"
+            | "invertPins"
             | "boardPos"
             | "boardRot"
             | "boardHflip"
@@ -1481,6 +1497,16 @@ pub struct ParsedCirc1 {
 /// (`compat::simulide`) for legacy `.sim1` / `.sim2` files.
 pub fn load_circ1(src: &str) -> Result<ParsedCirc1> {
     let mut parsed = parse_circ1(src).or_else(|_| crate::compat::simulide::parse_to_circ1(src))?;
+    let revision = src
+        .lines()
+        .find(|line| line.trim_start().starts_with("<circuit"))
+        .and_then(|line| {
+            prop(&parse_xml_props(line), "rev").and_then(|value| value.parse::<u32>().ok())
+        })
+        .unwrap_or(0);
+    for item in &mut parsed.items {
+        item.graphic.invert_pins_absolute = revision == 0 || revision >= 250602;
+    }
     // Legacy circuits may leave `connectGnd` at its default `true` while still wiring
     // `-PinG`. Expose the external GND pin so the saved wire stays attached.
     for it in &mut parsed.items {
@@ -1504,7 +1530,7 @@ pub fn load_circ1(src: &str) -> Result<ParsedCirc1> {
 pub fn to_parsed_circuit(parsed: ParsedCirc1) -> ParsedCircuit {
     let mut items = Vec::with_capacity(parsed.items.len());
     for it in parsed.items {
-        let comp = match &it.part {
+        let mut comp = match &it.part {
             Part::SubPackage(_) => continue,
             Part::Mcu(m) => {
                 let dev_prop = if !m.device.is_empty() && m.device != it.circ_id {
@@ -1590,6 +1616,21 @@ pub fn to_parsed_circuit(parsed: ParsedCirc1) -> ParsedCircuit {
                 comp
             }
         };
+        if let Some(pins) = &it.graphic.invert_pins {
+            let prefix = format!("{}-", it.circ_id);
+            for pin_id in comp.pin_ids() {
+                if let Some(local) = pin_id.strip_prefix(&prefix) {
+                    let listed = pins.iter().any(|pin| pin == local);
+                    if it.graphic.invert_pins_absolute {
+                        comp.set_pin_inverted(&pin_id, listed);
+                    } else if listed {
+                        if let Some(default) = comp.set_pin_inverted(&pin_id, false) {
+                            comp.set_pin_inverted(&pin_id, !default);
+                        }
+                    }
+                }
+            }
+        }
 
         let main_comp = it.graphic.main_comp || matches!(&it.part, Part::Mcu(m) if m.is_main_comp);
         items.push(ParsedItem {

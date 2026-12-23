@@ -274,6 +274,7 @@ impl Scene {
         let before_wires = self.wires.len();
         self.items.retain(|it| !it.selected);
         if !drop_items.is_empty() {
+            self.prune_inverted_pins();
             for it in &mut self.items {
                 it.links.retain(|target| !drop_items.contains(target));
             }

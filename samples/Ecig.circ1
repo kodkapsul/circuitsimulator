@@ -16,7 +16,7 @@
 <item itemtype="Tunnel" CircId="Tunnel-39" Name="SCL" IsBus="false" Pos="68,-308" rotation="-90" idLabPos="-16,-24" valLabPos="-16,20" />
 <item itemtype="Tunnel" CircId="Tunnel-44" Name="IO3" IsBus="false" Pos="-256,-352" idLabPos="-16,-24" valLabPos="-16,20" />
 <item itemtype="Tunnel" CircId="Tunnel-45" Name="IO4" IsBus="false" Pos="-256,-344" idLabPos="-16,-24" valLabPos="-16,20" />
-<item itemtype="Mcu" CircId="mega328-48" Device="mega328" MainComp="false" Frequency="8 MHz" ForceFreq="true" Program="firmware.hex" AutoLoad="true" SavePgm="false" Pgm="" LogicSymbol="false" Package="1- mega328_DIP" SaveEepr="true" eeprom="0,0,224,64,0,0,0,0,0,0,0," RstEnabled="true" ExtOsc="false" WdtEnabled="false" ClkOut="false" Pos="-236,-392" idLabPos="0,-20" valLabPos="-16,20" />
+<item itemtype="Mcu" CircId="mega328-48" Device="mega328" MainComp="false" Frequency="8 MHz" ForceFreq="true" Program="firmware.hex" AutoLoad="true" SavePgm="false" Pgm="" LogicSymbol="false" Package="1- mega328_DIP" SaveEepr="true" eeprom="0,0,0,65,0,0,0,0,0,0,0," RstEnabled="true" ExtOsc="false" WdtEnabled="false" ClkOut="false" Pos="-236,-392" idLabPos="0,-20" valLabPos="-16,20" />
 <item itemtype="Tunnel" CircId="Tunnel-50" Name="IO2" IsBus="false" Pos="-256,-360" idLabPos="-16,-24" valLabPos="-16,20" />
 <item itemtype="Tunnel" CircId="Tunnel-51" Name="IO8" IsBus="false" Pos="-256,-280" idLabPos="-16,-24" valLabPos="-16,20" />
 <item itemtype="Tunnel" CircId="Tunnel-52" Name="IO9" IsBus="false" Pos="-188,-280" hflip="-1" idLabPos="-16,-24" valLabPos="-16,20" />

@@ -665,6 +665,9 @@ fn parse_legacy_graphic_attrs(attrs: &[(String, String)]) -> GraphicAttrs {
             "valLabRot" | "val_rot" => g.val_rot = v.parse().unwrap_or(0),
             "mainComp" | "MainComp" => g.main_comp = parse_bool(v),
             "Links" => g.links = circ1::parse_links_attr(v),
+            "invertPins" => {
+                g.invert_pins = Some(circ1::parse_links_attr(&circ1::unescape_xml_attr(v)))
+            }
             _ => {}
         }
     }

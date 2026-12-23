@@ -1,6 +1,18 @@
 <?xml version='1.0' encoding='utf-8'?>
 <TS version="2.1" language="tr_TR">
 <context>
+    <name>EguiSettings</name>
+    <message><source>Reset supported settings</source><translation>Desteklenen ayarları sıfırla</translation></message>
+    <message><source>Some interface text is not translated yet.</source><translation>Bazı arayüz metinleri henüz çevrilmedi.</translation></message>
+    <message><source>Theme, font, user folder and update checks are not yet available in this interface.</source><translation>Tema, yazı tipi, kullanıcı klasörü ve güncelleme denetimi bu arayüzde henüz kullanılamıyor.</translation></message>
+    <message><source>Message panel word wrapping is not yet configurable.</source><translation>Mesaj panelinde satır kaydırma henüz ayarlanamıyor.</translation></message>
+    <message><source>Canvas scrollbars are not yet available.</source><translation>Tuval kaydırma çubukları henüz kullanılamıyor.</translation></message>
+    <message><source>Refresh rate takes effect when the simulation starts.</source><translation>Yenileme hızı simülasyon başladığında uygulanır.</translation></message>
+    <message><source>Slope steps take effect when the simulation starts.</source><translation>Eğim adımları simülasyon başladığında uygulanır.</translation></message>
+    <message><source>The code editor is not available in this interface.</source><translation>Kod düzenleyici bu arayüzde kullanılamıyor.</translation></message>
+    <message><source>Canvas repaint and editor diagnostics are not yet available.</source><translation>Tuval yeniden çizim ve düzenleyici tanılamaları henüz kullanılamıyor.</translation></message>
+</context>
+<context>
     <name>ADC</name>
     <message>
         <location filename="../../src/components/logic/adc.cpp" line="24" />

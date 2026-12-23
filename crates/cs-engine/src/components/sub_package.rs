@@ -234,6 +234,22 @@ impl SubPackage {
         Ok(())
     }
 
+    fn get_bckgnd_data(&self) -> PropValue {
+        PropValue::String(self.package.bckgnd_data.clone())
+    }
+    fn set_bckgnd_data(&mut self, v: PropValue) -> Result<(), PropError> {
+        let data = expect_string("BckGndData", v)?;
+        if data.len() % 2 != 0 || !data.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(PropError::Invalid {
+                id: "BckGndData".into(),
+                value: "expected even-length hexadecimal data".into(),
+            });
+        }
+        self.package.bckgnd_data = data;
+        self.resolve_background(None);
+        Ok(())
+    }
+
     fn get_package_file(&self) -> PropValue {
         PropValue::String(self.package.package_file.clone())
     }
@@ -314,6 +330,16 @@ impl Component for SubPackage {
             p.structural = true;
             p
         };
+        const BACKGROUND_DATA: PropDef<SubPackage> = {
+            let mut p = PropDef::string(
+                "BckGndData",
+                "Background Data",
+                SubPackage::get_bckgnd_data,
+                SubPackage::set_bckgnd_data,
+            );
+            p.show_by_default = false;
+            p
+        };
         const SUBC_TYPE_OPTIONS: &[&str] = &["None", "MCU", "Logic", "Board", "Shield", "Other"];
         static PROPS: &[PropDef<SubPackage>] = &[
             PropDef::string(
@@ -357,6 +383,7 @@ impl Component for SubPackage {
                 SubPackage::get_background,
                 SubPackage::set_background,
             ).with_info("File for background image."),
+            BACKGROUND_DATA,
             PropDef::string(
                 "PackageFile",
                 "Package File",
@@ -366,6 +393,10 @@ impl Component for SubPackage {
             PINS,
         ];
         PROPS
+    }
+
+    fn saves_prop(&self, id: &str) -> bool {
+        id != "BckGndData" || !self.package.bckgnd_data.is_empty()
     }
 
     fn pin_geoms(&self) -> Vec<CompPin> {

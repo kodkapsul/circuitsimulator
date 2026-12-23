@@ -225,6 +225,7 @@ impl Canvas {
 
     pub(crate) fn finish_component_change(&mut self, spec: ComponentChange) -> Change {
         if spec.structural {
+            self.scene.prune_inverted_pins();
             self.scene.drop_wires_to_missing_pins();
             self.scene.sync_wires_for(std::slice::from_ref(&spec.uid));
         }
@@ -259,7 +260,7 @@ impl Canvas {
         let Some(pending) = self.pending.take() else {
             return false;
         };
-        if pending.circ1 == self.scene.to_circ1() {
+        if pending.circ1 == self.to_circ1() {
             return false;
         }
         self.history.undo.push(pending);

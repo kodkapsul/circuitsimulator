@@ -102,24 +102,29 @@ impl Scene {
     /// Single O(N) scan to find the owning `&Item` and the local pin name suffix.
     /// Returns `None` when `pin_id` cannot be matched to any item.
     pub fn find_item_for_pin<'a>(&'a self, pin_id: &'a str) -> Option<(&'a Item, &'a str)> {
-        self.items.iter().find_map(|it| {
-            if pin_id.starts_with(it.id.as_str())
-                && (pin_id.len() == it.id.len() || pin_id[it.id.len()..].starts_with('-'))
-            {
-                let local = pin_id
-                    .strip_prefix(it.id.as_str())
-                    .unwrap_or("")
-                    .strip_prefix('-')
-                    .unwrap_or("");
-                Some((it, local))
-            } else {
-                None
-            }
-        })
+        self.items
+            .iter()
+            .filter_map(|it| {
+                if pin_id.starts_with(it.id.as_str())
+                    && (pin_id.len() == it.id.len() || pin_id[it.id.len()..].starts_with('-'))
+                {
+                    let local = pin_id
+                        .strip_prefix(it.id.as_str())
+                        .unwrap_or("")
+                        .strip_prefix('-')
+                        .unwrap_or("");
+                    Some((it, local))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(item, _)| item.id.len())
     }
 
     pub fn is_pin_inverted(&self, pin_id: &str) -> bool {
-        let default_inv = if let Some((it, local)) = self.find_item_for_pin(pin_id) {
+        let default_inv = if let Some(inverted) = self.default_sim_pin_inversion(pin_id) {
+            inverted
+        } else if let Some((it, local)) = self.find_item_for_pin(pin_id) {
             it.kind.is_pin_default_inverted(local)
         } else if let Some((item_id, local)) = pin_id.rsplit_once('-') {
             self.item_by_id(item_id)
@@ -133,6 +138,53 @@ impl Scene {
         } else {
             default_inv
         }
+    }
+
+    fn default_sim_pin_inversion(&self, pin_id: &str) -> Option<bool> {
+        let Some((item, _)) = self.find_item_for_pin(pin_id) else {
+            return None;
+        };
+        if !item.pins().iter().any(|pin| pin.id == pin_id)
+            || !matches!(
+                item.kind,
+                Part::AndGate(_)
+                    | Part::OrGate(_)
+                    | Part::XorGate(_)
+                    | Part::NotGate(_)
+                    | Part::BufferGate(_)
+                    | Part::FlipFlop(_)
+                    | Part::Latch(_)
+                    | Part::Mux(_)
+                    | Part::Demux(_)
+                    | Part::Comparator(_)
+                    | Part::BcdToDec(_)
+                    | Part::DecToBcd(_)
+                    | Part::BcdTo7Segment(_)
+                    | Part::Counter(_)
+                    | Part::BinCounter(_)
+                    | Part::ShiftReg(_)
+            )
+        {
+            return None;
+        }
+        let mut circuit = crate::Circuit::new();
+        item.kind.add_to_circuit(&item.id, &mut circuit);
+        circuit
+            .comp_mut(&item.id)
+            .and_then(|comp| comp.set_pin_inverted(pin_id, false))
+    }
+
+    pub fn supports_pin_inversion(&self, pin_id: &str) -> bool {
+        self.default_sim_pin_inversion(pin_id).is_some()
+    }
+
+    pub(crate) fn prune_inverted_pins(&mut self) {
+        let valid: HashSet<String> = self
+            .items
+            .iter()
+            .flat_map(|item| item.pins().into_iter().map(|pin| pin.id))
+            .collect();
+        self.inverted_pins.retain(|pin| valid.contains(pin));
     }
 
     pub fn is_pin_pullup(&self, pin_id: &str) -> bool {

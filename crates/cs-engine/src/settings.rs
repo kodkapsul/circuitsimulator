@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::overlays::OverlayLayoutConfig;
@@ -235,6 +237,40 @@ impl AppSettings {
         }
     }
 
+    pub fn try_save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = PathBuf::from(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| std::fs::rename(&temp, path));
+        if let Err(error) = result {
+            if let Err(cleanup) = std::fs::remove_file(&temp) {
+                return Err(io::Error::other(format!(
+                    "{error}; cannot remove temporary settings file {}: {cleanup}",
+                    temp.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn clamp(&mut self) {
         self.canvas_width = self.canvas_width.clamp(1, 10_000);
         self.canvas_height = self.canvas_height.clamp(1, 10_000);
@@ -401,6 +437,16 @@ pub fn edit(f: impl FnOnce(&mut AppSettings)) {
     g.save();
 }
 
+pub fn try_edit(f: impl FnOnce(&mut AppSettings)) -> io::Result<()> {
+    let mut current = cell().lock().expect("settings lock");
+    let mut updated = current.clone();
+    f(&mut updated);
+    updated.clamp();
+    updated.try_save_to(&default_path())?;
+    *current = updated;
+    Ok(())
+}
+
 /// Per-circuit values stored in the `.circ1` header. C++ `Circuit` + `Simulator`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CircSettings {
@@ -563,6 +609,31 @@ mod tests {
         assert!(loaded.log_word_wrap);
         assert_eq!(loaded.recent_circuits[0], "/tmp/a.sim1");
         let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn fallible_settings_save_replaces_existing_file_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-settings-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.language = "en".into();
+        settings.canvas_width = 1234;
+        settings.try_save_to(&file).unwrap();
+        settings.canvas_width = 2345;
+        settings.try_save_to(&file).unwrap();
+        assert_eq!(AppSettings::load_from(&file).canvas_width, 2345);
+        assert!(settings.try_save_to(&dir).is_err());
+        assert_eq!(AppSettings::load_from(&file).canvas_width, 2345);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
