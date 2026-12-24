@@ -415,8 +415,14 @@ impl Viewer {
 impl eframe::App for Viewer {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let update_start = Instant::now();
-        let (window_rect, no_input) =
-            ctx.input(|input| (input.viewport().outer_rect, input.raw.events.is_empty()));
+        let (window_rect, inner_rect, no_input) = ctx.input(|input| {
+            (
+                input.viewport().outer_rect,
+                input.viewport().inner_rect,
+                input.raw.events.is_empty(),
+            )
+        });
+        self.app_state.capture_window(window_rect, inner_rect);
         let window_move_only =
             canvas_render::window_moved_without_input(self.last_window_rect, window_rect, no_input);
         self.last_window_rect = window_rect;
@@ -637,6 +643,12 @@ impl eframe::App for Viewer {
         if self.simulation.is_some() {
             self.simulation_info
                 .record_gui_time(update_start, Instant::now());
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if let Err(error) = self.app_state.save() {
+            eprintln!("{error}");
         }
     }
 }

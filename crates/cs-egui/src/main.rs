@@ -20,6 +20,7 @@ mod app_devices;
 mod app_document;
 mod app_settings;
 mod app_simulation;
+mod app_state;
 mod app_update;
 mod canvas_input;
 mod canvas_render;
@@ -44,6 +45,7 @@ mod status_bar;
 
 use ac_sweep::AcSweep;
 use app_settings::AppSettingsPanel;
+use app_state::AppState;
 #[cfg(test)]
 use canvas_input::EditorTarget;
 use canvas_input::{EditorPointer, KeyboardInput};
@@ -159,6 +161,7 @@ fn theme_color(rgb: u32) -> egui::Color32 {
 /// Canlı simülasyon kendi Canvas örneğine sahiptir; yalnızca mesajlar ve kareler paylaşılır.
 struct Viewer {
     canvas: Canvas,
+    app_state: AppState,
     palette: Palette,
     gpu: VelloGpu,
     render_state: RenderState,
@@ -227,6 +230,7 @@ impl Viewer {
         render_state: RenderState,
         fit: bool,
         source: Option<String>,
+        app_state: AppState,
     ) -> Result<Self, String> {
         if !render_state
             .adapter
@@ -256,6 +260,7 @@ impl Viewer {
         component_library.sync(&canvas);
         Ok(Self {
             canvas,
+            app_state,
             palette: Palette::light(),
             gpu,
             render_state,
@@ -345,9 +350,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         canvas.to_circ1()
     });
+    let app_state = AppState::load().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        AppState::default()
+    });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_drag_and_drop(true),
+        persist_window: false,
+        viewport: app_state.apply_window(egui::ViewportBuilder::default().with_drag_and_drop(true)),
         ..Default::default()
     };
     eframe::run_native(
@@ -357,8 +367,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let state = cc.wgpu_render_state.clone().ok_or_else(|| {
                 io::Error::other("The experimental viewer requires the wgpu renderer")
             })?;
-            let viewer =
-                Viewer::new(canvas, state, path.is_some(), source).map_err(io::Error::other)?;
+            let viewer = Viewer::new(canvas, state, path.is_some(), source, app_state)
+                .map_err(io::Error::other)?;
             Ok(Box::new(viewer))
         }),
     )?;

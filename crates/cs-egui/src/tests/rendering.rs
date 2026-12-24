@@ -99,7 +99,14 @@ fn shared_gpu_texture_renders_and_survives_resize() {
         target_format: TextureFormat::Rgba8Unorm,
         renderer: Arc::new(RwLock::new(renderer)),
     };
-    let mut viewer = Viewer::new(Canvas::new(), state, false, None).expect("initialize Vello");
+    let mut viewer = Viewer::new(
+        Canvas::new(),
+        state,
+        false,
+        None,
+        crate::AppState::default(),
+    )
+    .expect("initialize Vello");
     viewer.canvas.set_show_grid(false);
     viewer.canvas.set_view_size(64.0, 64.0);
     let id = viewer
