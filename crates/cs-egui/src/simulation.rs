@@ -213,6 +213,8 @@ pub enum Event {
     Stopped,
 }
 
+/// Düzenleme Canvas'ını taşımadan ayrı iş parçacığıyla komut ve sonuç alışverişi yapar.
+/// Kare yuvası yalnızca son görüntüyü tutar; yavaş UI sınırsız kare biriktirmez.
 pub struct Worker {
     commands: Sender<Command>,
     events: Receiver<Event>,
@@ -279,6 +281,7 @@ impl Worker {
         })
     }
 
+    /// Hızlı görünüm değişikliklerini birleştirerek işçinin eski konumlarla dolmasını önler.
     pub fn set_view(&self, view: View) -> Result<(), String> {
         let mut pending = self
             .view
@@ -497,6 +500,7 @@ fn publish_frame(
     Ok(())
 }
 
+/// İşçinin Canvas'ı burada oluşturulur; UI'daki düzenleme belgesi iş parçacıkları arasında taşınmaz.
 fn run(
     source: String,
     path: String,
@@ -1431,7 +1435,7 @@ mod tests {
         fs::write(&path, [0x12; 512]).unwrap();
         let mut canvas = Canvas::empty();
         let uid = canvas.scene_mut().add_sdcard(0.0, 0.0);
-        crate::apply_sd_card_action(&mut canvas, &uid, Some(&path), false).unwrap();
+        crate::file_actions::apply_sd_card_action(&mut canvas, &uid, Some(&path), false).unwrap();
         let source = canvas.to_circ1();
         let mut worker =
             Worker::start(source, String::new(), egui::Context::default(), None).unwrap();
@@ -1462,7 +1466,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(fs::read(&path).unwrap()[0], 0xA5);
 
-        crate::apply_sd_card_action(&mut canvas, &uid, None, false).unwrap();
+        crate::file_actions::apply_sd_card_action(&mut canvas, &uid, None, false).unwrap();
         let mut worker = Worker::start(
             canvas.to_circ1(),
             String::new(),

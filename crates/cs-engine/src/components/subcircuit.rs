@@ -278,9 +278,27 @@ impl Subcircuit {
         let s = expect_string("Program", v)?;
         self.program = s.clone();
         if !self.nested_src.is_empty() {
+            if let Some(target) = subcircuit::primary_nested_mcu_id(&self.nested_src) {
+                for ((inner_id, prop), value) in &mut self.exposed_overrides {
+                    if inner_id == &target && prop.eq_ignore_ascii_case("Program") {
+                        *value = s.clone();
+                    }
+                }
+            }
             self.nested_src = subcircuit::set_nested_mcu_program(&self.nested_src, None, &s);
         }
         Ok(())
+    }
+
+    pub(crate) fn sync_program_from_exposed_override(&mut self) {
+        let Some(target) = subcircuit::primary_nested_mcu_id(&self.nested_src) else {
+            return;
+        };
+        if let Some((_, value)) = self.exposed_overrides.iter().find(|((inner_id, prop), _)| {
+            inner_id == &target && prop.eq_ignore_ascii_case("Program")
+        }) {
+            self.program = value.clone();
+        }
     }
 
     fn get_exposed_props(&self) -> PropValue {

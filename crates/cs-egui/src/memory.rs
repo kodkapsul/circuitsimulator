@@ -349,7 +349,7 @@ impl MemoryWindow {
                             .clicked();
                     });
                     let old = self.selected;
-                    super::memory_grid_selectable(
+                    crate::monitor::memory_grid_selectable(
                         ui,
                         &info.data,
                         "component_memory",

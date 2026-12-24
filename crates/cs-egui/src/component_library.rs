@@ -216,9 +216,10 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::canvas_input::{self, EditorPointer};
+    use crate::file_actions;
     use crate::simulation::Worker;
     use crate::tests::text_position;
-    use crate::{EditorPointer, editor_pointer_input, load_circuit};
     use cs_engine::canvas::PlaceKind;
     use cs_engine::canvas::scene::Part;
 
@@ -249,7 +250,7 @@ mod tests {
         fs::write(&parent, "<circuit version=\"1.0.0\">\n</circuit>").unwrap();
 
         let mut canvas = Canvas::empty();
-        load_circuit(&mut canvas, &parent).unwrap();
+        file_actions::load_circuit(&mut canvas, &parent).unwrap();
         let mut library = ComponentLibrary::default();
         library.sync(&canvas);
         assert!(
@@ -320,7 +321,7 @@ mod tests {
         let source = canvas.to_circ1();
         fs::write(&parent, &source).unwrap();
         let mut reloaded = Canvas::empty();
-        load_circuit(&mut reloaded, &parent).unwrap();
+        file_actions::load_circuit(&mut reloaded, &parent).unwrap();
         let item = reloaded
             .scene()
             .items()
@@ -389,7 +390,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let other_circuit = other.join("other.circ1");
         fs::write(&other_circuit, "<circuit version=\"1.0.0\">\n</circuit>").unwrap();
-        load_circuit(&mut reloaded, &other_circuit).unwrap();
+        file_actions::load_circuit(&mut reloaded, &other_circuit).unwrap();
         library.sync(&reloaded);
         assert!(
             !library
@@ -496,7 +497,7 @@ mod tests {
                             library.restore_preview(preview);
                         }
                         placed = changed;
-                        editor_pointer_input(
+                        canvas_input::editor_pointer_input(
                             canvas,
                             ui,
                             &response,

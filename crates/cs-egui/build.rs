@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let ui_icons = icons.parent().ok_or("missing icon directory")?.join("ui");
     let mut source = String::from("static UI_ICONS: &[(&str, &[u8])] = &[\n");
-    for name in ["play_arrow.svg", "pause.svg", "stop.svg"] {
+    for name in ["play_arrow.svg", "pause.svg", "stop.svg", "file_open.svg"] {
         let path = ui_icons.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         let path = path

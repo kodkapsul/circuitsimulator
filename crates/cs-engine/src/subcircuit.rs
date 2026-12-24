@@ -803,41 +803,43 @@ pub fn nested_mcu_program(src: &str) -> Option<String> {
     fallback
 }
 
+/// Dışarı açılmış ilk MCU'yu, yoksa ilk MCU'yu üst devrenin firmware hedefi yapar.
+pub fn primary_nested_mcu_id(src: &str) -> Option<String> {
+    let mut first_mcu = None;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("<item") {
+            continue;
+        }
+        let properties = parse_xml_props(trimmed);
+        let Some(typ) = properties
+            .first()
+            .filter(|p| p.0 == "itemtype")
+            .map(|p| p.1.as_str())
+        else {
+            continue;
+        };
+        if !is_nested_mcu_type(typ) {
+            continue;
+        }
+        if let Some(cid) = prop(&properties, "CircId") {
+            if first_mcu.is_none() {
+                first_mcu = Some(cid.to_string());
+            }
+            if is_exposed_attr(&properties) {
+                return Some(cid.to_string());
+            }
+        }
+    }
+    first_mcu
+}
+
 /// Updates the `Program` attribute on a matching (or exposed `mainComp="true"`, else first,
 /// if `target_inner_id` is `None`) nested MCU or QemuDevice `<item>` line in `src`.
 pub fn set_nested_mcu_program(src: &str, target_inner_id: Option<&str>, program: &str) -> String {
-    let preferred_id = if target_inner_id.is_some() {
-        target_inner_id.map(str::to_string)
-    } else {
-        let mut first_mcu = None;
-        let mut exposed_mcu = None;
-        for line in src.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("<item") {
-                continue;
-            }
-            let properties = parse_xml_props(trimmed);
-            let Some(typ) = properties
-                .first()
-                .filter(|p| p.0 == "itemtype")
-                .map(|p| p.1.as_str())
-            else {
-                continue;
-            };
-            if !is_nested_mcu_type(typ) {
-                continue;
-            }
-            if let Some(cid) = prop(&properties, "CircId") {
-                if first_mcu.is_none() {
-                    first_mcu = Some(cid.to_string());
-                }
-                if is_exposed_attr(&properties) && exposed_mcu.is_none() {
-                    exposed_mcu = Some(cid.to_string());
-                }
-            }
-        }
-        exposed_mcu.or(first_mcu)
-    };
+    let preferred_id = target_inner_id
+        .map(str::to_string)
+        .or_else(|| primary_nested_mcu_id(src));
 
     let mut updated = false;
     src.lines()

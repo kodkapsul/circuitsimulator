@@ -667,6 +667,95 @@ fn temp_test_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn subcircuit_program_keeps_primary_and_exposed_firmware_in_sync() {
+    let dir = temp_test_dir("firmware");
+    let board_path = dir.join("dual_board.circ1");
+    fs::write(
+        &board_path,
+        r#"<circuit version="1.0.0">
+<item itemtype="SubPackage" CircId="Package-1" Name="BOARD" Width="4" Height="4" Pins="Pin; type=; xpos=-8; ypos=8; angle=180; length=8; space=0; id=P1; label=P1&#xa;" />
+<item itemtype="QemuDevice" CircId="Esp32-2" mainComp="true" Program="board.bin" />
+<item itemtype="QemuDevice" CircId="Esp32-3" mainComp="true" Program="other.bin" />
+</circuit>"#,
+    )
+    .unwrap();
+    let parent_path = dir.join("parent.circ1");
+    let source = r#"<circuit version="1.0.0">
+<item itemtype="Subcircuit" CircId="board-1" Device="dual_board" Program="stale.bin" ExposedProps="Esp32-2;Program=effective.bin&#xa;Esp32-3;Program=other.bin" />
+</circuit>"#;
+    fn programs(canvas: &Canvas) -> (String, String, String) {
+        let Part::Subcircuit(subc) = &canvas.scene().item_by_id("board-1").unwrap().kind else {
+            panic!("expected subcircuit");
+        };
+        let exposed = subcircuit::exposed_items(&subc.nested_src);
+        let program = |id: &str| {
+            exposed
+                .iter()
+                .find(|item| item.circ_id == id)
+                .unwrap()
+                .part
+                .get_prop_text("Program")
+                .unwrap()
+        };
+        (subc.program.clone(), program("Esp32-2"), program("Esp32-3"))
+    }
+
+    let load = |canvas: &mut Canvas, source: &str| {
+        canvas
+            .load_circ1(source, Some(parent_path.to_string_lossy().into_owned()))
+            .unwrap();
+    };
+    let mut canvas = Canvas::empty();
+    load(&mut canvas, source);
+    assert_eq!(
+        programs(&canvas),
+        (
+            "effective.bin".into(),
+            "effective.bin".into(),
+            "other.bin".into()
+        )
+    );
+    canvas
+        .try_set_prop_text_for("board-1", "Program".into(), "new.bin".into())
+        .unwrap();
+    assert_eq!(
+        programs(&canvas),
+        ("new.bin".into(), "new.bin".into(), "other.bin".into())
+    );
+    let saved = canvas.to_circ1();
+    let mut reloaded = Canvas::empty();
+    load(&mut reloaded, &saved);
+    assert_eq!(programs(&reloaded), programs(&canvas));
+    canvas.undo();
+    assert_eq!(
+        programs(&canvas),
+        (
+            "effective.bin".into(),
+            "effective.bin".into(),
+            "other.bin".into()
+        )
+    );
+    canvas.redo();
+    assert_eq!(programs(&canvas), programs(&reloaded));
+
+    canvas
+        .try_set_prop_text_for(
+            "board-1",
+            "exposed:Esp32-3:Program".into(),
+            "second.bin".into(),
+        )
+        .unwrap();
+    assert_eq!(
+        programs(&canvas),
+        ("new.bin".into(), "new.bin".into(), "second.bin".into())
+    );
+    load(&mut reloaded, &canvas.to_circ1());
+    assert_eq!(programs(&reloaded), programs(&canvas));
+    fs::remove_file(board_path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn exposed_props_save_reload_modified_undo_redo_and_copy_paste() {
     let dir = temp_test_dir("persist");
     let divider_subc = r#"<circuit version="1.0.0">

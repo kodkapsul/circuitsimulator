@@ -447,6 +447,7 @@ impl Scene {
                             &subc.nested_src,
                             &subc.exposed_overrides,
                         );
+                        subc.sync_program_from_exposed_override();
                     }
                     if let Some(dir) = item.source_dir.as_deref() {
                         subc.resolve_background_from_origin(Path::new(dir));

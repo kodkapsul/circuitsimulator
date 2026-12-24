@@ -59,6 +59,7 @@ The project is structured as a Rust workspace with modular crates:
 CircuitSimulator/
 ├── crates/
 │   ├── cs-app/       # Qt Quick / QML application shell, native windowing, canvas items
+│   ├── cs-egui/      # Qt-free egui/wgpu application shell
 │   ├── cs-engine/    # MNA solver, digital event engine, component catalog, canvas rendering, CLI
 │   ├── cs-mcu/       # Pure-Rust MCU cores (AVR, PIC, 8051, 6502, Z80) and hardware peripherals
 │   ├── cs-qemu/      # QEMU co-simulation bridge and shared-memory arena for ESP32/STM32
@@ -67,6 +68,9 @@ CircuitSimulator/
 ├── resources/        # Shaders, icons, fonts, translations, MCU definitions, and assets
 └── scripts/          # Build and packaging scripts (macOS app bundler, translations)
 ```
+
+For the Turkish architecture guide, module responsibilities, and data flows,
+see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -193,6 +197,11 @@ The separate `cs-egui` prototype opens a circuit view:
 ```sh
 cargo run -p cs-egui -- path/to/circuit.sim1
 ```
+
+The entry point and shared application state are in `crates/cs-egui/src/main.rs`;
+document lifecycle, frame orchestration, canvas input/rendering and the
+simulation worker are organized in separate modules. See
+[ARCHITECTURE.md](ARCHITECTURE.md) for the module map and data flow.
 
 Starting without a file opens an empty, untitled circuit ready for editing and
 simulation. Use Open to choose a circuit with the native file picker, or drop
@@ -397,12 +406,17 @@ Save writes in place, so a failed write may leave a partially written file.
 The properties window closes when simulation starts; no component-property
 hover popup is shown. For a subcircuit, the window also shows editable
 properties of components marked as exposed in its source circuit. Changes are
-stored per instance and support Undo/Redo. Exposed property values currently
+stored per instance and support Undo/Redo. The primary nested MCU's firmware is
+edited once in the subcircuit's Main section; its other exposed properties and
+other MCUs' firmware fields remain available. Exposed property values currently
 cannot contain `<`, double quotes or line breaks.
 
 When stopped, right-click a single top-level MCU for Load Firmware, Reload
 Firmware, Load EEPROM data from file, or Save EEPROM data to file. Use the
-native file picker to select the file.
+native file picker to select the file; load and save commands open it directly.
+Reload Firmware uses the MCU's existing firmware path.
+In the MCU properties window, the file icon beside Program File selects and
+applies a firmware path; typing a path still requires Enter or Apply.
 EEPROM imports support `.data`, Intel HEX and binary files. Exports create new
 `.data` or `.bin` files and never overwrite an existing file. Imports and firmware
 changes support Undo/Redo and target only the clicked MCU. EEPROM is included in

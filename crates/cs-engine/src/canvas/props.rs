@@ -338,7 +338,10 @@ impl Canvas {
                     for (k, v) in update.persisted_changes {
                         subc.exposed_overrides.insert((inner_id.to_string(), k), v);
                     }
-                    if prop_name.eq_ignore_ascii_case("Program") {
+                    if prop_name.eq_ignore_ascii_case("Program")
+                        && subcircuit::primary_nested_mcu_id(&subc.nested_src).as_deref()
+                            == Some(inner_id)
+                    {
                         subc.program = text.clone();
                     }
                     subc.refresh_board_children();
